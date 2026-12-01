@@ -78,6 +78,7 @@ export const telefonoLocal = (wa) => {
 
 /** Nombre del perfil de WhatsApp limpio ("✨Mharia✨" → "Mharia"; "~Josse" → "Josse"), o ''. */
 export function nombreLimpio(perfil) {
-  const n = String(perfil ?? '').normalize('NFC').replace(/[^\p{L}\p{M}\s'.-]/gu, ' ').replace(/\s+/g, ' ').trim();
+  // v3.12: NFKC convierte letras "de adorno" (𝕭𝖗𝖆𝖞𝖆𝖓) en letras normales (Brayan) para la cajera y Loggro.
+  const n = String(perfil ?? '').normalize('NFKC').replace(/[^\p{L}\p{M}\s'.-]/gu, ' ').replace(/\s+/g, ' ').trim();
   return n.replace(/[^\p{L}]/gu, '').length >= 2 ? n.slice(0, 60) : '';
 }

@@ -17,7 +17,7 @@ import { product_names, CATALOGOS, areaPorId, grupoPorId, precios, nombrePorId }
 import config from '../config/env.js';
 import negocio from '../config/negocio.js';
 import { memoria, datosDe, recordar, olvidar, usarNombres, turnoDeMemoria } from './memoria.js';
-import { datosEnTexto, telefonoLocal, PAGOS } from './datosCliente.js';
+import { datosEnTexto, telefonoLocal, PAGOS, nombreLimpio } from './datosCliente.js';
 import { tamanoEnTexto } from './pizzasCombinadas.js';
 import { pideCarta, pideMenu, pideWeb, cartasPdfPedidas, temaDelMenu, temaPizza, temaParrilla } from './menuYCartas.js';
 import { esPreguntaDeServicio, respuestaServicio } from './horaColombia.js';
@@ -73,6 +73,20 @@ const BOTONES_OBS = [
   { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
 ];
 
+// v3.12: pedido sin el formulario (cliente que no abre el Flow): datos que faltan y "Enviar así".
+const BOTONES_PAGO = [
+  { type: 'reply', reply: { id: 'pg_ef', title: 'Efectivo 💵' } },
+  { type: 'reply', reply: { id: 'pg_tr', title: 'Transferencia 🏦' } },
+  { type: 'reply', reply: { id: 'pg_qr', title: 'Código QR 📱' } },
+];
+const PAGO_POR_BOTON = { pg_ef: 'Efectivo', pg_tr: 'Transferencia', pg_qr: 'Codigo QR' };
+const BOTONES_SIN_FLOW = [
+  { type: 'reply', reply: { id: 'sf_ok', title: 'Enviar así ✅' } },
+  { type: 'reply', reply: { id: 'sf_form', title: 'Llenar formulario 📝' } },
+];
+// Envío automático programado tras el último recordatorio (uno por cliente).
+const autoEnvios = new Map();
+
 // Recordatorios del pedido pendiente (un temporizador por cliente).
 const temporizadores = new Map();
 
@@ -116,7 +130,7 @@ class MessageHandler {
           await whatsappService.markAsRead(message.id);
           return;
         }
-        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
+        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_|pg_|sf_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
       }
       if (isWithinBusinessHours() || message?.from === "573161763710") {
         if (message?.type === 'text') {
@@ -630,7 +644,22 @@ class MessageHandler {
       case 'ent_dom': case 'ent_rec':
         if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
         recordar(to, { entrega: option === 'ent_dom' ? 'domicilio' : 'restaurante' });
+        if (sesion(to).pedido?.estado === 'datos') return this.completarSinFlow(to); // v3.12
         return this.pedirConfirmacion(to);
+      // v3.12: datos del pedido por el chat (sin el formulario).
+      case 'pg_ef': case 'pg_tr': case 'pg_qr':
+        if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+        recordar(to, { pago: PAGO_POR_BOTON[option] });
+        if (sesion(to).pedido?.estado === 'datos') return this.completarSinFlow(to);
+        return this.recordarPedido(to);
+      case 'sf_ok':
+        if (!this.pedidoPendiente(to) || sesion(to).pedido?.estado !== 'datos') { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+        return this.completarSinFlow(to);
+      case 'sf_form':
+        if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+        await this.menuPedido(to);
+        if (autoEnvios.has(to)) this.programarEnvioAuto(to); // le damos otro rato para llenarlo
+        return;
       case 'obs_no':
         if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
         recordar(to, { obsListas: true });
@@ -718,7 +747,8 @@ class MessageHandler {
     let response;
     // v3.11: las observaciones también van en el aviso al negocio (no solo en la comanda de Loggro).
     const rec = String(datosPedido?.datos?.recomendacion ?? '').trim();
-    const pedidoStrTemplate = `${String(pedidoStr ?? '').replace(/\n/g, '  |  ')}${rec && !adicional ? `  |  📝 ${rec}` : ''}`;
+    const porChat = datosPedido?.datos?.porChat && !adicional ? '  |  💬 Pedido por chat (sin formulario)' : ''; // v3.12
+    const pedidoStrTemplate = `${String(pedidoStr ?? '').replace(/\n/g, '  |  ')}${rec && !adicional ? `  |  📝 ${rec}` : ''}${porChat}`;
     const entrega = entregaTexto(datosPedido.datos);
     if (datosPedido.datos.pago === "Efectivo") {
       const templateVars = [
@@ -766,6 +796,16 @@ class MessageHandler {
     let response;
     const pedidoStrTemplate = String(pedidoStr ?? '').replace(/\n/g, '  |  ');
     if (screen === "SUMMARY") {
+      // v3.12: el pedido ya se había enviado con los datos del chat y luego llenó el formulario:
+      // no se cobra ni se avisa otra vez (flow.js tampoco repite la comanda).
+      const ped = obtenerSesion(to)?.pedido;
+      if (ped?.porChat && ped.flowTardio) {
+        ped.flowTardio = false;
+        if (datosPedido && ped.datos) datosPedido.datos = ped.datos;
+        await whatsappService.sendMessage(to, 'Tu pedido ya lo habíamos enviado a la cocina ✅ con los datos que nos diste por el chat. Si necesitas cambiar algo, escríbele a un asesor 👇');
+        await this.sendContact(to);
+        return;
+      }
       if (!datosPedido?.datos) {
         await whatsappService.sendMessage(to, 'No encontré los datos de tu pedido 😔. Vuelve a enviarlo desde el carrito, por favor.');
         return;
@@ -975,7 +1015,7 @@ class MessageHandler {
 
     const pedidoLoggro = {
       table: config.LOGGRO_TABLE_ID,
-      groupName: `${adicional ? '➕ ADICIONAL\n' : ''}Nombre: ${data.name}\nTeléfono: ${data.phone}\nEntrega: ${entregaTexto(data)}`,
+      groupName: `${adicional ? '➕ ADICIONAL\n' : ''}${data.porChat && !adicional ? '💬 PEDIDO POR CHAT (sin formulario)\n' : ''}Nombre: ${data.name}\nTeléfono: ${data.phone}\nEntrega: ${entregaTexto(data)}`,
       orders
     };
 
@@ -1246,7 +1286,7 @@ class MessageHandler {
     if (s.combo?.origen !== 'carrito') s.combo = null; // cualquier otro carrito: pedido normal
     s.pizza1 = null;
 
-    if (!isWithinBusinessHours() && to !== "573161763710") {
+    if (!isWithinBusinessHours()) {
       await whatsappService.sendMessage(to, `🌙 En este momento estamos cerrados. Recibimos pedidos ${negocio.horarioTexto()}.\nTu carrito queda guardado en WhatsApp 🛒: envíalo de nuevo cuando abramos 😊`);
       return;
     }
@@ -1400,10 +1440,15 @@ class MessageHandler {
     const pendiente = this.pedidoPendiente(from);
     const t = String(texto ?? '').trim();
     const n = normalizar(t).replace(/[¿?¡!.,]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (pendiente && p?.paso === 'entrega') {
+    // v3.12: "¿A nombre de quién va el pedido?" (pedido sin el formulario).
+    if (pendiente && p?.estado === 'datos' && p.pidiendo === 'nombre') {
+      const nombre = this.nombreEnTexto(t);
+      if (nombre) { recordar(from, { nombre }); await this.completarSinFlow(from); return { atendido: true }; }
+    }
+    if (pendiente && (p?.paso === 'entrega' || (p?.estado === 'datos' && p.pidiendo === 'entrega'))) {
       const e = /^(a |para |por )?(domicilio|domi|que me lo traigan|traerlo|envio)( por favor| porfa)?$/.test(n) ? 'domicilio'
         : /^(para |a )?(recoger|recogerlo|recogerla|llevar|para llevar|restaurante|en el restaurante|alla|alli|en el local|comer alla|comer en el restaurante|paso yo|yo paso|lo recojo|la recojo|paso a recogerlo|paso a recogerla)( por favor| porfa)?$/.test(n) ? 'restaurante' : null;
-      if (e) { recordar(from, { entrega: e }); await this.pedirConfirmacion(from); return { atendido: true }; }
+      if (e) { recordar(from, { entrega: e }); await (p.estado === 'datos' ? this.completarSinFlow(from) : this.pedirConfirmacion(from)); return { atendido: true }; }
     }
     let { observaciones, resto } = observacionesEnTexto(t);
     if (observaciones.length) {
@@ -1567,6 +1612,12 @@ class MessageHandler {
       return true;
     }
     if (pendiente) {
+      // v3.12: le estábamos pidiendo los datos por el chat → seguimos (o se envía el pedido).
+      if (config.PEDIDO_SIN_FLOW && p.estado === 'datos' && p.pidiendo) {
+        await whatsappService.sendMessage(to, anote);
+        await this.completarSinFlow(to);
+        return true;
+      }
       await whatsappService.sendMessage(to, `${anote}${anotados.pago === 'Codigo QR' ? '. Te envío el QR apenas confirmes el pedido' : ''}`);
       await this.recordarPedido(to);
       return true;
@@ -1650,6 +1701,7 @@ class MessageHandler {
     s.ultimaTarjeta = null;
     // v3.11: el próximo pedido vuelve a preguntar entrega y observaciones (las de este ya van en los datos).
     olvidar(numero, 'observaciones', 'obsListas', 'entrega', 'direccion');
+    this.cancelarEnvioAuto(numero);
     clearTimeout(temporizadores.get(numero));
     temporizadores.delete(numero);
   }
@@ -1662,6 +1714,7 @@ class MessageHandler {
     s.modoCarrito = null;
     s.carritoNuevo = null;
     olvidar(to, 'observaciones', 'obsListas', 'entrega', 'direccion'); // v3.11
+    this.cancelarEnvioAuto(to); // v3.12
     clearTimeout(temporizadores.get(to));
     temporizadores.delete(to);
     await whatsappService.sendMessage(to, 'Listo, cancelé tu pedido 👍. Cuando quieras, escribe *pedir* y te muestro las cartas.');
@@ -1686,14 +1739,183 @@ class MessageHandler {
     } else if (p.estado === 'confirmar') {
       const texto = `${automatico ? '⏰ ' : ''}Tu pedido sigue esperando 🛒\n\n${this.textoResumenPedido(to)}\n\n¿Lo confirmamos?${cierre}`;
       await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), BOTONES_CONFIRMAR);
+    } else if (config.PEDIDO_SIN_FLOW && (ultimo || p.pidiendo)) {
+      // v3.12: último recordatorio (o ya le estábamos pidiendo un dato): sin el formulario.
+      await this.recordarSinFlow(to, { automatico, cierre });
     } else {
       await this.menuPedido(to, {
         header: automatico ? '⏰ ¿Seguimos con tu pedido?' : '¿Seguimos con tu pedido? 😊',
         body: `Solo falta que llenes tus datos de entrega y pago. Toca *Pedido* 👇${cierre}`,
       });
+      // v3.12: si nos falta algún dato para poder enviarlo sin el formulario, se pregunta aquí mismo.
+      if (config.PEDIDO_SIN_FLOW && automatico) {
+        const falta = this.faltanSinFlow(to)[0];
+        if (falta) await this.pedirDatoSinFlow(to, falta, { intro: 'O si prefieres, respóndeme aquí 👇\n\n' });
+      }
     }
     if (automatico) this.programarRecordatorio(to);
     return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  //  v3.12 · Pedido sin el formulario (clientes que no abren el Flow)
+  // ---------------------------------------------------------------------------
+  //
+  //  Confirmó el pedido → Flow → 1er recordatorio (Flow + "o respóndeme aquí" con lo que falte) →
+  //  último recordatorio:
+  //    · con nombre, entrega y pago → resumen con los datos + "Enviar así ✅ / Llenar formulario 📝" y
+  //      "si en N min no lo llenas, lo enviamos así" → a los N min se envía solo;
+  //    · si falta algo → se pide por el chat (botones de pago, "¿a nombre de quién?") y, apenas
+  //      responde lo último, el pedido se envía.
+  //  El celular sale del número de WhatsApp. Si después llena el formulario, no se repite la comanda.
+
+  /** Datos del pedido como los manda el Flow, armados con lo que el cliente dijo en el chat. */
+  datosSinFlow(to) {
+    const s = sesion(to);
+    const d = datosDe(to);
+    const parcial = s.pedido?.flowParcial ?? {}; // si alcanzó a llenar la 1ª pantalla del formulario
+    const entrega = esDomicilio(parcial) ? 'domicilio' : (parcial.address || parcial.paradonde) ? 'restaurante' : d.entrega;
+    const data = {
+      name: String(parcial.name || d.nombre || '').trim(),
+      phone: String(parcial.phone || telefonoLocal(to)).trim(),
+      address: ['domicilio', 'restaurante'].includes(entrega) ? entrega : '',
+      paradonde: ['domicilio', 'restaurante'].includes(entrega) ? entrega : '',
+      pago: PAGOS.includes(parcial.pago) ? parcial.pago : PAGOS.includes(d.pago) ? d.pago : '',
+      recomendacion: String(parcial.recomendacion || '').trim(),
+      porChat: true,
+    };
+    if (entrega === 'domicilio' && d.direccion) data.direccion = d.direccion;
+    return this.conObservaciones(to, data);
+  }
+
+  /** Lo que falta para enviar el pedido sin el formulario: 'entrega' | 'pago' | 'nombre'. */
+  faltanSinFlow(to) {
+    const d = this.datosSinFlow(to);
+    return [!d.address && 'entrega', !d.pago && 'pago', !d.name && 'nombre'].filter(Boolean);
+  }
+
+  /** Pregunta un dato por el chat (botones de entrega o pago; el nombre se escribe). */
+  async pedirDatoSinFlow(to, dato, { intro = '' } = {}) {
+    const p = sesion(to).pedido;
+    if (p) p.pidiendo = dato;
+    if (dato === 'entrega') return whatsappService.sendInteractiveButtons(to, `${intro}¿Tu pedido es para *domicilio* o para *recoger* en el restaurante?`.slice(0, 1024), BOTONES_ENTREGA.slice(0, 2));
+    if (dato === 'pago') return whatsappService.sendInteractiveButtons(to, `${intro}¿Cómo vas a pagar? 💳`.slice(0, 1024), BOTONES_PAGO);
+    return whatsappService.sendMessage(to, `${intro}¿A nombre de quién va el pedido? ✍️`);
+  }
+
+  /** Último recordatorio (o pregunta repetida) sin el formulario. */
+  async recordarSinFlow(to, { automatico = false, cierre = '' } = {}) {
+    const p = sesion(to).pedido;
+    const falta = this.faltanSinFlow(to)[0];
+    const ante = `${automatico ? '⏰ ' : ''}Tu pedido sigue esperando 🛒\n\n`;
+    if (falta) {
+      await this.pedirDatoSinFlow(to, falta, { intro: `${ante}Si prefieres no llenar el formulario, respóndeme aquí y envío tu pedido 😊\n\n` });
+      return;
+    }
+    if (!automatico && !p?.pidiendo) return;
+    const min = config.RECORDATORIO_PEDIDO_MIN;
+    await whatsappService.sendInteractiveButtons(to, `${automatico ? '⏰ ' : ''}Aún no has llenado el formulario 📝. Tenemos estos datos:\n\n${this.textoDatosSinFlow(to)}\n\nSi en *${min} minutos* no llenas el formulario, enviamos tu pedido así a la cocina 👨‍🍳 (o toca *Enviar así* ahora).${cierre}`.slice(0, 1024), BOTONES_SIN_FLOW);
+    if (automatico) this.programarEnvioAuto(to);
+  }
+
+  /** Resumen con los datos que se van a enviar. */
+  textoDatosSinFlow(to) {
+    const s = sesion(to);
+    const d = this.datosSinFlow(to);
+    const sub = Number(s.datosPedido?.monto || 0);
+    const total = sub + valorDomicilio(d);
+    return [
+      `*Tu pedido* 🛒`, '', s.pedidoStr, '',
+      `*Total: ${cop(total)}*${valorDomicilio(d) ? ` (con domicilio)` : ''}`,
+      `👤 ${d.name}`,
+      `📱 ${d.phone}`,
+      esDomicilio(d) ? `🛵 A domicilio${d.direccion ? ` (${d.direccion})` : ''}` : '🏠 Recoges en el restaurante',
+      `💳 ${TEXTO_PAGO[d.pago] ? `Pagas ${TEXTO_PAGO[d.pago]}` : d.pago}`,
+      ...(d.recomendacion ? [`📝 ${d.recomendacion}`] : []),
+    ].join('\n');
+  }
+
+  /** Respondió un dato por el chat: pregunta el siguiente o envía el pedido. */
+  async completarSinFlow(to) {
+    const p = sesion(to).pedido;
+    if (!this.pedidoPendiente(to) || p?.estado !== 'datos') return this.recordarPedido(to);
+    const falta = this.faltanSinFlow(to)[0];
+    if (falta) return this.pedirDatoSinFlow(to, falta);
+    return this.enviarPedidoSinFlow(to);
+  }
+
+  /** Envía el pedido con los datos del chat: Sheets, comanda en Loggro, aviso a NOTIFY_NUMBERS y cobro. */
+  async enviarPedidoSinFlow(to, { automatico = false } = {}) {
+    const s = sesion(to);
+    const p = s.pedido;
+    this.cancelarEnvioAuto(to);
+    if (!this.pedidoPendiente(to) || p?.estado !== 'datos') return false;
+    if (this.faltanSinFlow(to).length) { await this.completarSinFlow(to); return false; }
+    if (!isWithinBusinessHours() && to !== '573161763710') {
+      await whatsappService.sendMessage(to, `🌙 Ya cerramos y tu pedido no alcanzó a enviarse a la cocina 😔. Recibimos pedidos ${negocio.horarioTexto()}.`);
+      return false;
+    }
+    const data = this.datosSinFlow(to);
+    const resumen = this.textoDatosSinFlow(to);
+    s.datosPedido = { ...(s.datosPedido ?? {}), datos: data };
+    this.completeHiring(s.pedidoStr, data, to);  // Google Sheets
+    this.completeOrder(s.productos, data);        // comanda en Loggro
+    this.pedidoEnviado(to, data);
+    s.pedido.porChat = true;
+    console.log(`[pedido] ${to}: enviado sin formulario (${automatico ? 'automático' : 'respondió por el chat'})`);
+    await whatsappService.sendMessage(to, `✅ ${automatico ? 'Como no llenaste el formulario, enviamos' : 'Listo, enviamos'} tu pedido a la cocina con estos datos:\n\n${resumen}`.slice(0, 4096));
+    await this.respFlow(to, 'SUMMARY', null, s.datosPedido, s.pedidoStr); // domicilio, aviso al negocio, QR o cuentas
+    return true;
+  }
+
+  /** "Si en N minutos no lo llenas, lo enviamos así". */
+  programarEnvioAuto(to) {
+    this.cancelarEnvioAuto(to);
+    const p = obtenerSesion(to)?.pedido;
+    if (!p) return;
+    const t = setTimeout(() => {
+      autoEnvios.delete(to);
+      if (obtenerSesion(to)?.pedido !== p) return; // cambió el pedido
+      this.enviarPedidoSinFlow(to, { automatico: true }).catch((error) => {
+        console.error('[pedido] no se pudo enviar el pedido sin formulario:', error.message);
+        reportarFalla(error, { to, step: 'enviar el pedido sin formulario' });
+      });
+    }, config.RECORDATORIO_PEDIDO_MIN * 60 * 1000);
+    t.unref?.();
+    autoEnvios.set(to, t);
+  }
+
+  cancelarEnvioAuto(to) {
+    clearTimeout(autoEnvios.get(to));
+    autoEnvios.delete(to);
+  }
+
+  /** flow.js (pantalla DETAILS): lo que alcanzó a llenar, por si no confirma el resumen. */
+  flowParcial(numero, data) {
+    const p = obtenerSesion(numero)?.pedido;
+    if (p && p.estado === 'datos' && data) p.flowParcial = { ...data };
+  }
+
+  /** flow.js (pantalla SUMMARY): ¿el pedido ya se envió por el chat? Entonces no se repite la comanda. */
+  flowTardio(numero) {
+    const p = obtenerSesion(numero)?.pedido;
+    if (!p?.porChat || p.estado !== 'enviado') return false;
+    p.flowTardio = true;
+    return true;
+  }
+
+  /** "Me llamo Ana María", "a nombre de Brayan", "Ana" → "Ana María" / "Brayan" (o '' si no parece un nombre). */
+  nombreEnTexto(texto) {
+    let t = nombreLimpio(String(texto ?? '').replace(/^(hola|buenas)[,!.\s]*/i, ''));
+    t = t.replace(/^(me llamo|mi nombre es|soy|a nombre de|al nombre de|nombre|es para|para)\s+/i, '').trim();
+    const n = normalizar(t);
+    const palabras = n.split(/\s+/).filter(Boolean);
+    if (!palabras.length || palabras.length > 5 || n.length > 40) return '';
+    // (Sin hablaDePlatos: "María" o "Mariana" se parecen a nombres de platos; sí se descarta un pedido: "una salchipapa".)
+    if (/[¿?]/.test(String(texto)) || /^(cuanto|cuanta|que|como|donde|cuando|cual|por que|porque|a que|hay|tienen|y el)\b/.test(n)) return '';
+    if (/\d/.test(t) || sinObservaciones(t) || esCancelar(t) || esCortesia(t) || esCompra(t) || this.esPedidoDePizza(n) || Object.keys(datosEnTexto(t)).length) return '';
+    if (/^(si|no|ok|listo|gracias|hola|buenas|buenos dias|buenas tardes|buenas noches|domicilio|recoger|efectivo|transferencia|nequi|qr|cancelar|asesor|menu|carta|pedido)$/.test(n)) return '';
+    return t.split(' ').map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
   }
 
   /** Programa el próximo recordatorio (o lo cancela si ya no hace falta). */

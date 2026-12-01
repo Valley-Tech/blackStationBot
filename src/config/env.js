@@ -87,6 +87,9 @@ export default {
   // v3.9: abrir el Flow de pedido con los datos que el cliente ya dio (pago, recoger/domicilio, nombre, teléfono).
   // Actívalo SOLO después de publicar el Flow con "init-values" (docs/FLOW-PEDIDO-PRECARGADO.json).
   FLOW_PRECARGA: /^(1|true|si|yes)$/i.test(process.env.FLOW_PRECARGA || 'false'),
+  // v3.12: si el cliente ignora el formulario del pedido, tras el último recordatorio el pedido se envía con
+  // los datos del chat (nombre, celular, entrega, pago, observaciones). false = como antes.
+  PEDIDO_SIN_FLOW: !/^(0|false|no)$/i.test(process.env.PEDIDO_SIN_FLOW || 'true'),
   // v3.10: la IA recibe la fecha y hora de Colombia y si el restaurante está abierto o cerrado.
   HORA_EN_IA: !/^(0|false|no)$/i.test(process.env.HORA_EN_IA || 'true'),
   // v3.10: menú en la página web (solo se envía si el cliente lo pide: "el menú en la página web").
