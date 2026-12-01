@@ -1246,7 +1246,7 @@ class MessageHandler {
     if (s.combo?.origen !== 'carrito') s.combo = null; // cualquier otro carrito: pedido normal
     s.pizza1 = null;
 
-    if (!isWithinBusinessHours() || to != "573161763710") {
+    if (!isWithinBusinessHours() || to !== "573161763710") {
       await whatsappService.sendMessage(to, `🌙 En este momento estamos cerrados. Recibimos pedidos ${negocio.horarioTexto()}.\nTu carrito queda guardado en WhatsApp 🛒: envíalo de nuevo cuando abramos 😊`);
       return;
     }
