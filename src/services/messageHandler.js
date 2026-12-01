@@ -22,6 +22,7 @@ import { tamanoEnTexto } from './pizzasCombinadas.js';
 import { pideCarta, pideMenu, pideWeb, cartasPdfPedidas, temaDelMenu, temaPizza, temaParrilla } from './menuYCartas.js';
 import { esPreguntaDeServicio, respuestaServicio } from './horaColombia.js';
 import { fotoEnCatalogo } from './fotosCatalogo.js';
+import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra } from './pedidoTexto.js';
 
 // v3.9: la memoria muestra los productos por su nombre ("[Bot mostró el producto: Pizza Hawaiana (8 porciones)]").
 usarNombres((id) => nombrePorId[id] ?? id);
@@ -59,6 +60,17 @@ const BOTONES_CONFIRMAR = [
   { type: 'reply', reply: { id: 'ped_ok', title: 'Confirmar pedido ✅' } },
   { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
   { type: 'reply', reply: { id: 'ped_cambiar', title: 'Cambiar pedido ✏️' } },
+];
+
+// v3.11: "¿Es para domicilio o para recoger?" y "¿Alguna observación para la cocina?" (máx. 3 botones, 20 caracteres).
+const BOTONES_ENTREGA = [
+  { type: 'reply', reply: { id: 'ent_dom', title: 'Domicilio 🛵' } },
+  { type: 'reply', reply: { id: 'ent_rec', title: 'Recoger 🏠' } },
+  { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
+];
+const BOTONES_OBS = [
+  { type: 'reply', reply: { id: 'obs_no', title: 'Sin observaciones ✅' } },
+  { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
 ];
 
 // Recordatorios del pedido pendiente (un temporizador por cliente).
@@ -104,7 +116,7 @@ class MessageHandler {
           await whatsappService.markAsRead(message.id);
           return;
         }
-        if (/^(ped_|cart_|ad_|pzc?_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
+        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
       }
       if (isWithinBusinessHours() || message?.from === "573161763710") {
         if (message?.type === 'text') {
@@ -358,7 +370,10 @@ class MessageHandler {
     if (/^3\d{9}$/.test(tel)) v.phone = tel;
     if (['restaurante', 'domicilio'].includes(d.entrega)) v.paradonde = d.entrega;
     if (PAGOS.includes(d.pago)) v.pago = d.pago;
-    if (d.direccion) v.recomendacion = `Dirección: ${d.direccion}`;
+    // v3.11: las observaciones para la cocina ("Sin salsa de maíz · Poca lechuga") van en Recomendaciones,
+    // junto con la dirección si la escribió en el chat.
+    const rec = [this.observaciones(to).join(' · '), d.direccion && d.entrega !== 'restaurante' ? `Dirección: ${d.direccion}` : ''].filter(Boolean).join(' · ');
+    if (rec) v.recomendacion = rec.slice(0, 300);
     return v;
   }
 
@@ -611,6 +626,15 @@ class MessageHandler {
       case 'cart_reemplazar': return this.usarCarritoNuevo(to, 'reemplazar');
       case 'ad_si': return this.procesarAdicional(to);
       case 'ad_no': return this.usarCarritoNuevo(to, 'nuevo');
+      // v3.11: entrega y observaciones antes del resumen con el total.
+      case 'ent_dom': case 'ent_rec':
+        if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+        recordar(to, { entrega: option === 'ent_dom' ? 'domicilio' : 'restaurante' });
+        return this.pedirConfirmacion(to);
+      case 'obs_no':
+        if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+        recordar(to, { obsListas: true });
+        return this.pedirConfirmacion(to);
       default: break;
     }
     if (typeof option === 'string' && option.startsWith('cat:')) {
@@ -692,7 +716,9 @@ class MessageHandler {
    */
   async cobrarPedido(to, datosPedido, pedidoStr, { adicional = false } = {}) {
     let response;
-    const pedidoStrTemplate = String(pedidoStr ?? '').replace(/\n/g, '  |  ');
+    // v3.11: las observaciones también van en el aviso al negocio (no solo en la comanda de Loggro).
+    const rec = String(datosPedido?.datos?.recomendacion ?? '').trim();
+    const pedidoStrTemplate = `${String(pedidoStr ?? '').replace(/\n/g, '  |  ')}${rec && !adicional ? `  |  📝 ${rec}` : ''}`;
     const entrega = entregaTexto(datosPedido.datos);
     if (datosPedido.datos.pago === "Efectivo") {
       const templateVars = [
@@ -745,7 +771,8 @@ class MessageHandler {
         return;
       }
       // v3.9: lo que eligió en el Flow queda en la memoria del turno (para "dame el QR", adicionales, la IA).
-      recordar(to, { pago: datosPedido.datos.pago, entrega: ['restaurante', 'domicilio'].includes(datosPedido.datos.address) ? datosPedido.datos.address : undefined, nombre: datosPedido.datos.name });
+      // (v3.11: la entrega no: el siguiente pedido la vuelve a preguntar; la de este pedido queda en s.pedido.datos.)
+      recordar(to, { pago: datosPedido.datos.pago, nombre: datosPedido.datos.name });
       // Domicilio ($3.000) solo si eligió "Pedir a domicilio" (address = "domicilio"), y una sola vez
       // aunque el Flow llegue repetido. Este monto es el que va en el aviso, en Wompi y en la transferencia.
       if (esDomicilio(datosPedido.datos) && !datosPedido.domicilioIncluido) {
@@ -1085,7 +1112,11 @@ class MessageHandler {
       }
     }
 
-    const t = saludo ? resto : texto;
+    // v3.11: paso del pedido ("¿domicilio o recoger?", "¿alguna observación?") y observaciones para la
+    // cocina ("No quiero que le echen salsa de maíz"): se anotan antes de buscar platos.
+    const previo = await this.atenderPasoYObservaciones(from, saludo ? resto : texto);
+    if (previo.atendido) return;
+    const t = previo.texto;
     const lower = t.toLowerCase().trim();
     const pregunta = this.isQuestion(lower);
 
@@ -1146,8 +1177,13 @@ class MessageHandler {
     const conSabor = Boolean(this.borradorPizza(s)?.sabor);
     const contextoPizza = vioPizzas && !otroPlato && (quiereCombinar(t) || quiereUnSolo(t) || saboresEnTexto(t).sabores.length >= 1 || (conSabor && tamanoEnTexto(t)));
     if ((this.esPedidoDePizza(lower) || contextoPizza) && !/\b(panzerott?is?|lasan)/.test(lower) && await this.atenderPizzaTexto(from, t, { pregunta, pideProducto })) return;
+    // v3.11: pedido escrito sin carrito ("Veci para pedirte una picada para 4 personas") → al pedido.
+    if (await this.pedidoPorTexto(from, t, { pregunta })) return;
     if (hablaDePlatos(t)) {
       const { tarjetas, sinFoto } = await buscarPlatos(from, t);
+      // v3.11: si después dice "me puedes vender una", es este producto (si se sabe cuál es exactamente).
+      const exacto = tarjetas.length === 1 ? resolverPedazo(t) : null;
+      s.ultimaTarjeta = exacto?.estado === 'ok' ? { id: exacto.id, at: Date.now() } : null;
       const carta = this.cartaPorTexto(lower);
       if (tarjetas.length > 10 && carta && pideProducto) return this.handleMenuOption(from, `cat:${carta}`); // "quiero una pizza" → la carta completa
       if (tarjetas.length) {
@@ -1274,13 +1310,201 @@ class MessageHandler {
     this.programarRecordatorio(to);
   }
 
-  /** "¿Está todo bien?" antes de mandar el Flow: confirmar, agregar más o cambiar. */
-  async pedirConfirmacion(to, { modo = 'nuevo' } = {}) {
+  /**
+   * v3.11 · Siguiente paso del pedido (carrito, texto o pizza), en este orden:
+   *   1. "¿Es para domicilio o para recoger?" (sin mostrar el subtotal todavía);
+   *   2. "¿Alguna observación para la cocina?" (salvo que ya la haya dicho en el chat);
+   *   3. resumen con el TOTAL (con el domicilio si es a domicilio) → Confirmar / Agregar más / Cambiar.
+   */
+  async pedirConfirmacion(to, { modo = 'nuevo', intro: antes = '' } = {}) {
     const s = sesion(to);
-    const intro = modo === 'agregar' ? '✅ Listo, lo agregué.\n\n' : modo === 'reemplazar' ? '✅ Listo, cambié tu pedido.\n\n' : '';
-    // (Sin la nota del domicilio, como lo dejaste. Antes quedó `${domicilio}` con el número 3000 pegado al subtotal: "$36.0003000".)
-    const texto = `${intro}*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n*Subtotal:* ${cop(s.datosPedido?.monto)}${this.textoAnotado(to)}\n\n¿Está todo bien?`;
-    await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), BOTONES_CONFIRMAR);
+    if (!s.pedido) s.pedido = { estado: 'confirmar', creadoAt: Date.now(), recordatorios: 0 };
+    const p = s.pedido;
+    const d = datosDe(to);
+    const intro = `${antes}${modo === 'agregar' ? '✅ Listo, lo agregué.\n\n' : modo === 'reemplazar' ? '✅ Listo, cambié tu pedido.\n\n' : ''}`;
+    if (!['domicilio', 'restaurante'].includes(d.entrega)) {
+      p.paso = 'entrega';
+      await whatsappService.sendInteractiveButtons(to, `${intro}*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n¿Es para *domicilio* o para *recoger* en el restaurante?`.slice(0, 1024), BOTONES_ENTREGA);
+      return;
+    }
+    if (!d.obsListas && !this.observaciones(to).length) {
+      p.paso = 'obs';
+      const entrega = `${d.entrega === 'domicilio' ? `🛵 Para domicilio${d.direccion ? ` (${d.direccion})` : ''}` : '🏠 Para recoger en el restaurante'}${d.pago ? ` · pagas ${TEXTO_PAGO[d.pago] ?? d.pago}` : ''} 👌`;
+      await whatsappService.sendInteractiveButtons(to, `${intro}${entrega}\n\n¿Tienes alguna *observación* para la cocina? ✍️\nEscríbela aquí (ej.: _sin salsa de maíz_, _poca lechuga_) o toca *Sin observaciones*.`.slice(0, 1024), BOTONES_OBS);
+      return;
+    }
+    p.paso = 'confirmar';
+    await whatsappService.sendInteractiveButtons(to, `${intro}${this.textoResumenPedido(to)}\n\n¿Está todo bien?`.slice(0, 1024), BOTONES_CONFIRMAR);
+  }
+
+  /** v3.11: resumen con el total: "Subtotal / Domicilio / *Total*" o solo "*Total*" si recoge. */
+  textoResumenPedido(to) {
+    const s = sesion(to);
+    const d = datosDe(to);
+    const subtotal = Number(s.datosPedido?.monto || 0);
+    const conDomicilio = d.entrega === 'domicilio' && Number(negocio.domicilio) > 0;
+    const lineas = [`*Tu pedido* 🛒`, '', s.pedidoStr, ''];
+    if (conDomicilio) lineas.push(`Subtotal: ${cop(subtotal)}`, `Domicilio: ${cop(negocio.domicilio)}`, `*Total: ${cop(subtotal + Number(negocio.domicilio))}*`);
+    else lineas.push(`*Total: ${cop(subtotal)}*`);
+    if (d.entrega === 'domicilio') lineas.push(`🛵 A domicilio${d.direccion ? ` (${d.direccion})` : ''}`);
+    else if (d.entrega === 'restaurante') lineas.push('🏠 Recoges en el restaurante');
+    if (d.pago) lineas.push(`💳 Pagas ${TEXTO_PAGO[d.pago] ?? d.pago}`);
+    const obs = this.observaciones(to);
+    if (obs.length) lineas.push(`📝 Observaciones: ${obs.join(' · ')}`);
+    return lineas.join('\n');
+  }
+
+  // ---------------------------------------------------------------------------
+  //  v3.11 · Observaciones para la cocina y pasos del pedido
+  // ---------------------------------------------------------------------------
+
+  /** Observaciones del pedido en curso (memoria del turno). */
+  observaciones(to) {
+    const o = datosDe(to).observaciones;
+    return Array.isArray(o) ? o : [];
+  }
+
+  anotarObservaciones(to, nuevas) {
+    const actuales = this.observaciones(to);
+    const norm = (x) => normalizar(x);
+    const lista = [...actuales];
+    for (const o of nuevas) if (o && !lista.some((x) => norm(x) === norm(o))) lista.push(o);
+    recordar(to, { observaciones: lista.slice(-8), obsListas: true });
+    return lista;
+  }
+
+  /**
+   * Datos del Flow con las observaciones del chat: si el cliente las borró u olvidó en el Flow, se
+   * agregan igual a "recomendacion" (así llegan a la comanda de Loggro, a Sheets y al aviso).
+   */
+  conObservaciones(numero, data) {
+    const obs = this.observaciones(numero);
+    if (!obs.length || !data) return data;
+    const rec = String(data.recomendacion ?? '').trim();
+    const faltan = obs.filter((o) => !normalizar(rec).includes(normalizar(o)));
+    if (!faltan.length) return data;
+    return { ...data, recomendacion: [rec, ...faltan].filter(Boolean).join(' · ') };
+  }
+
+  /**
+   * Antes del resto de la conversación:
+   *   · en el paso "¿domicilio o recoger?", la palabra suelta ("domicilio", "recoger", "para llevar");
+   *   · observaciones en cualquier mensaje ("sin cebolla", "No quiero que le echen salsa de maíz");
+   *   · en el paso "¿alguna observación?", el texto libre ES la observación ("bien tostado", "la salsa
+   *     aparte") y "no" / "ninguna" / "así está bien" = sin observaciones.
+   * Devuelve { atendido, texto } — texto: lo que queda del mensaje para seguir (sin las observaciones).
+   */
+  async atenderPasoYObservaciones(from, texto) {
+    const s = sesion(from);
+    const p = s.pedido;
+    const pendiente = this.pedidoPendiente(from);
+    const t = String(texto ?? '').trim();
+    const n = normalizar(t).replace(/[¿?¡!.,]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (pendiente && p?.paso === 'entrega') {
+      const e = /^(a |para |por )?(domicilio|domi|que me lo traigan|traerlo|envio)( por favor| porfa)?$/.test(n) ? 'domicilio'
+        : /^(para |a )?(recoger|recogerlo|recogerla|llevar|para llevar|restaurante|en el restaurante|alla|alli|en el local|comer alla|comer en el restaurante|paso yo|yo paso|lo recojo|la recojo|paso a recogerlo|paso a recogerla)( por favor| porfa)?$/.test(n) ? 'restaurante' : null;
+      if (e) { recordar(from, { entrega: e }); await this.pedirConfirmacion(from); return { atendido: true }; }
+    }
+    let { observaciones, resto } = observacionesEnTexto(t);
+    if (observaciones.length) {
+      const queda = resto && resto.split(' ').length > 1 && (hablaDePlatos(resto) || this.esPedidoDePizza(resto) || Object.keys(datosEnTexto(resto)).length);
+      if (!queda) {
+        // "que la papa venga bien dorada": lo que sobra no es relleno ("la quiero", "por favor") → se anota
+        // la frase completa, para que la cocina no reciba solo "Bien dorada".
+        const relleno = /^(?:(?:y|e|pero|que|la|lo|las|los|el|me|nos|le|quiero|quisiera|queremos|por favor|porfa|porfavor|gracias|ah|ahh|ok|bueno|veci|vecino|vecina|amigo|amiga|senor|senora|señor|señora|eso si|eso|todo|toda|todos|si|sí|para|mi|pedido|orden|ojo|recuerda|recuerden|porfis|please|pls|una|un|observacion|recomendacion|:)\s*)*$/;
+        if (resto && !relleno.test(normalizar(resto).replace(/[.,!¡¿?]/g, ' ').replace(/\s+/g, ' ').trim()) && t.split(/\s+/).length <= 25) {
+          const frase = t.replace(/\s+/g, ' ').replace(/[.!]+$/, '').trim();
+          observaciones = [frase.charAt(0).toUpperCase() + frase.slice(1)];
+        }
+        this.anotarObservaciones(from, observaciones);
+        await this.responderObservacion(from, observaciones);
+        return { atendido: true };
+      }
+      this.anotarObservaciones(from, observaciones);
+      return { atendido: false, texto: resto };
+    }
+    if (pendiente && p?.paso === 'obs') {
+      if (sinObservaciones(t)) { recordar(from, { obsListas: true }); await this.pedirConfirmacion(from); return { atendido: true }; }
+      if (/^(si|sii+|claro|si señor|si senor|si tengo|si,? tengo una|tengo una|una cosa|si,? una)$/.test(n)) {
+        await whatsappService.sendInteractiveButtons(from, 'Claro 😊 Escríbeme tu observación para la cocina ✍️', BOTONES_OBS);
+        return { atendido: true };
+      }
+      const palabras = n.split(' ').filter(Boolean).length;
+      // Preguntas ("y el valor", "cuánto se demora") no son observaciones (no se usa isQuestion: "que la papa venga dorada" sí es).
+      const pregunta = /^(y\s+)?(que|cual|cuales|cuanto|cuanta|cuando|donde|como|por que|porque|a que hora|hay|tienen|tiene|el valor|valor|total|precio|me (dices|das) el (valor|total))\b/.test(n)
+        || /\b(valor|total|precio|cuanto|demora|demoran|tarda|tardan|horario|ubicacion|nequi|daviplata|transferencia|efectivo|qr)\b/.test(n);
+      const esOtraCosa = pregunta || hablaDePlatos(t) || this.esPedidoDePizza(n) || esCancelar(t) || esCortesia(t) || /[¿?]/.test(t)
+        || Object.keys(datosEnTexto(t)).length || pideCarta(t) || pideMenu(t) || palabras > 25 || /^(asesor|ayuda|ubicacion|cancelar)$/.test(n);
+      if (!esOtraCosa && palabras >= 1) {
+        const obs = t.replace(/\s+/g, ' ').replace(/[.!]+$/, '').trim();
+        this.anotarObservaciones(from, [obs.charAt(0).toUpperCase() + obs.slice(1)]);
+        await this.responderObservacion(from, [obs]);
+        return { atendido: true };
+      }
+    }
+    return { atendido: false, texto: t };
+  }
+
+  /** "📝 Anoté para la cocina: …" y sigue el pedido donde iba. */
+  async responderObservacion(to, obs) {
+    const s = sesion(to);
+    const p = s.pedido;
+    const anote = `📝 Anoté para la cocina: *${obs.join(' · ')}*`;
+    const enviado = p?.estado === 'enviado' && Date.now() - (p.ultimoAt ?? p.enviadoAt ?? 0) < 3 * 3600 * 1000;
+    if (this.pedidoPendiente(to)) {
+      if (p.estado === 'datos') {
+        // Ya tiene el formulario: se le manda otra vez, con la observación precargada.
+        await whatsappService.sendMessage(to, `${anote} 👌`);
+        await this.menuPedido(to, { header: 'Tu formulario actualizado 📝', body: 'Ya incluye tu observación. Toca *Pedido* para terminar 👇' });
+        return;
+      }
+      return this.pedirConfirmacion(to, { intro: `${anote} 👌\n\n` });
+    }
+    if (enviado) {
+      // El pedido ya está en cocina: no hay cómo cambiar la comanda desde aquí.
+      await whatsappService.sendMessage(to, `${anote}\n\nComo tu pedido ya fue enviado a la cocina, escríbele ya mismo a un asesor para que la tengan en cuenta 👇`);
+      await this.sendContact(to);
+      return;
+    }
+    await whatsappService.sendMessage(to, `${anote} 👌\nLa tendremos en cuenta en tu pedido. ¿Qué te gustaría pedir? 😊`);
+  }
+
+  /**
+   * v3.11 · Pedido escrito, sin carrito: "me regalas 2 perros rancheros y una coca cola 1.5",
+   * "Veci para pedirte una picada para 4 personas", "me puedes vender una" (después de una tarjeta).
+   * Los productos exactos entran al pedido como si hubiera enviado el carrito; lo que no se sabe cuál
+   * es ("una salchipapa") se muestra en tarjetas. Devuelve true si lo atendió.
+   */
+  async pedidoPorTexto(from, t, { pregunta }) {
+    const s = sesion(from);
+    const compra = esCompra(t);
+    const preguntaReal = /[¿?]/.test(t) && !compra;
+    if (preguntaReal || (pregunta && !compra)) return false;
+    // "¿cuánto vale…?", "¿qué trae…?": preguntas sobre el plato, no pedidos.
+    if (/\b(cuanto|precio|valor|que trae|que lleva|ingredientes|recomiendas|recomienda)\b/.test(normalizar(t))) return false;
+    let { items, dudosos } = productosEnTexto(t);
+    if (!items.length && !dudosos.length && compra) {
+      const u = s.ultimaTarjeta;
+      if (u && Date.now() - u.at < 30 * 60000 && /\b(una|uno|esa|ese|esta|este|la|lo|vender|vendes|venden|damela|mandamela|pidemela)\b/.test(normalizar(t)) && nombrePorId[u.id]) {
+        const n = /\b(dos|2)\b/.test(normalizar(t)) ? 2 : /\b(tres|3)\b/.test(normalizar(t)) ? 3 : 1;
+        items = [{ id: u.id, nombre: nombrePorId[u.id], cantidad: n, precio: precios[nombrePorId[u.id]] ?? 0 }];
+      }
+    }
+    // Solo con intención de compra ("quiero…", "me regalas…", "una picada…"); el nombre suelto
+    // ("perro ranchero") sigue mostrando la tarjeta.
+    if (!items.length || !compra) return false;
+    s.ultimaTarjeta = null;
+    const product_items = items.map((i) => ({ product_retailer_id: i.id, quantity: i.cantidad, item_price: i.precio, currency: 'COP' }));
+    if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
+    await this.recibirCarrito(from, { product_items });
+    if (dudosos.length) {
+      const { tarjetas } = await buscarPlatos(from, dudosos[0]);
+      if (tarjetas.length) {
+        if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
+        await enviarTarjetas(from, tarjetas, dudosos[0], { cuerpo: `¿Cuál quieres de estas? 👇 Agrégala al carrito 🛒 y la sumo a tu pedido` });
+      }
+    }
+    return true;
   }
 
   /**
@@ -1310,11 +1534,18 @@ class MessageHandler {
         else if (pago === 'Transferencia') await whatsappService.sendMessage(to, `${negocio.cuentasBancarias}\n\nCuando transfieras, envíanos la captura del comprobante 😊`);
         return true;
       }
-      const domicilio = d.entrega === 'domicilio' && negocio.domicilio ? `\n_(+ ${cop(negocio.domicilio)} del domicilio)_` : '';
-      const resumen = `Tu pedido va así 🧾\n\n${s.pedidoStr}\n\n*Subtotal:* ${cop(s.datosPedido?.monto)}${domicilio}${this.textoAnotado(to)}`;
+      // v3.11: el total depende de domicilio / recoger: si aún no lo sabemos, se pregunta primero.
       if (p.estado === 'confirmar') {
-        await whatsappService.sendInteractiveButtons(to, `${resumen}\n\n¿Lo confirmamos?`.slice(0, 1024), BOTONES_CONFIRMAR);
+        if (!['domicilio', 'restaurante'].includes(d.entrega)) return this.pedirConfirmacion(to, { intro: 'Te digo el total apenas me digas cómo lo recibes 😊\n\n' }).then(() => true);
+        if (p.paso !== 'confirmar') {
+          const sub = Number(s.datosPedido?.monto || 0);
+          const total = d.entrega === 'domicilio' ? sub + Number(negocio.domicilio || 0) : sub;
+          await this.pedirConfirmacion(to, { intro: `El total de tu pedido es *${cop(total)}*${d.entrega === 'domicilio' ? ' (con domicilio)' : ''} 🧾\n\n` });
+          return true;
+        }
+        await whatsappService.sendInteractiveButtons(to, `${this.textoResumenPedido(to)}\n\n¿Lo confirmamos?`.slice(0, 1024), BOTONES_CONFIRMAR);
       } else {
+        const resumen = `Tu pedido va así 🧾\n\n${this.textoResumenPedido(to)}`;
         await whatsappService.sendMessage(to, resumen);
         await this.menuPedido(to, { header: '¿Seguimos con tu pedido? 😊', body: 'Solo falta que llenes tus datos de entrega y pago. Toca *Pedido* 👇' });
       }
@@ -1375,7 +1606,7 @@ class MessageHandler {
     }
     s.modoCarrito = modo;
     await whatsappService.sendMessage(to, modo === 'agregar'
-      ? 'Perfecto 👌 Elige lo que quieras agregar y envía el carrito 🛒: lo sumo a tu pedido.'
+      ? 'Perfecto 👌 Elige lo que quieras agregar y envía el carrito 🛒 (o escríbeme qué más quieres): lo sumo a tu pedido.'
       : 'Claro 👌 Arma tu carrito 🛒 con el pedido como lo quieres y envíalo: reemplazo el anterior.\n\n💡 En el carrito puedes cambiar cantidades o quitar productos antes de enviarlo.');
     await this.menuCartas(to);
     this.programarRecordatorio(to);
@@ -1416,6 +1647,9 @@ class MessageHandler {
     const s = sesion(numero);
     s.pedido = { ...(s.pedido ?? {}), estado: 'enviado', enviadoAt: Date.now(), ultimoAt: Date.now(), datos: { ...data } };
     s.modoCarrito = null;
+    s.ultimaTarjeta = null;
+    // v3.11: el próximo pedido vuelve a preguntar entrega y observaciones (las de este ya van en los datos).
+    olvidar(numero, 'observaciones', 'obsListas', 'entrega', 'direccion');
     clearTimeout(temporizadores.get(numero));
     temporizadores.delete(numero);
   }
@@ -1427,6 +1661,7 @@ class MessageHandler {
     s.pedidoStr = '';
     s.modoCarrito = null;
     s.carritoNuevo = null;
+    olvidar(to, 'observaciones', 'obsListas', 'entrega', 'direccion'); // v3.11
     clearTimeout(temporizadores.get(to));
     temporizadores.delete(to);
     await whatsappService.sendMessage(to, 'Listo, cancelé tu pedido 👍. Cuando quieras, escribe *pedir* y te muestro las cartas.');
@@ -1445,8 +1680,11 @@ class MessageHandler {
     if (automatico) p.recordatorios = (p.recordatorios ?? 0) + 1;
     const ultimo = automatico && p.recordatorios >= config.RECORDATORIO_PEDIDO_MAX;
     const cierre = ultimo ? '\n\nSi ya no lo quieres, escribe *cancelar*.' : '';
-    if (p.estado === 'confirmar') {
-      const texto = `${automatico ? '⏰ ' : ''}Tu pedido sigue esperando 🛒\n\n${s.pedidoStr}\n\n*Subtotal:* ${cop(s.datosPedido?.monto)}\n\n¿Lo confirmamos?${cierre}`;
+    if (p.estado === 'confirmar' && p.paso && p.paso !== 'confirmar') {
+      // v3.11: seguía en "¿domicilio o recoger?" / "¿alguna observación?": se le vuelve a preguntar.
+      await this.pedirConfirmacion(to, { intro: `${automatico ? '⏰ ' : ''}Tu pedido sigue esperando 🛒${cierre ? ` (${cierre.trim()})` : ''}\n\n` });
+    } else if (p.estado === 'confirmar') {
+      const texto = `${automatico ? '⏰ ' : ''}Tu pedido sigue esperando 🛒\n\n${this.textoResumenPedido(to)}\n\n¿Lo confirmamos?${cierre}`;
       await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), BOTONES_CONFIRMAR);
     } else {
       await this.menuPedido(to, {

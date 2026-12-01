@@ -101,7 +101,8 @@ export const quierePedirGenerico = (texto) => /\b(pedir|pedido|ordenar|orden|dom
 const NUMEROS = { un: 1, una: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
 export function cantidadPedida(texto) {
   const t = normalizar(texto);
-  const d = t.match(/\b(\d{1,2})\b(?!\s*(porciones|porcion|oz|ml|cm|litros?|lt|gr|g|k|mil))/);
+  // v3.11: "picada para 4 personas", "parrillada 3 carnes": el número es del plato, no la cantidad.
+  const d = t.replace(/\bpara\s+\d{1,2}\b/g, ' ').match(/\b(\d{1,2})\b(?!\s*(porciones|porcion|oz|ml|cm|litros?|lt|l\b|gr|g|k|mil|personas?|carnes|sabores|piezas|presas|alitas))/);
   if (d) return Number(d[1]);
   const w = t.match(/\b(dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b/);
   return w ? NUMEROS[w[1]] : null;
