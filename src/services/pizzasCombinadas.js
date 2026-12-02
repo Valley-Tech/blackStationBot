@@ -18,7 +18,7 @@
  * armar el producto que entra al pedido. La conversación (botones, listas, pasos) está en
  * messageHandler.js (sección "Pizzas combinadas").
  */
-import { product_names, precios } from '../data/catalogo.js';
+import { product_names, precios, nombrePorId } from '../data/catalogo.js';
 import { normalizar } from './conversacion.js';
 
 export const TAMANOS = [4, 6, 8, 12];
@@ -122,6 +122,13 @@ export function bordeItem(tipo, tamano, cantidad = 1) {
   if (!id) return null;
   return { product_retailer_id: id, quantity: cantidad, item_price: precios[nombre] ?? 0, currency: 'COP', comboPreguntado: true };
 }
+/** v3.13: "Borde Queso (6 porciones)" (id) → { tipo: "Queso", tamano: 6 } o null. */
+export function bordeDeId(id) {
+  const m = String(nombrePorId[String(id)] ?? '').match(/^Borde (.+) \((\d+) porciones\)$/);
+  return m ? { tipo: m[1], tamano: Number(m[2]) } : null;
+}
+/** v3.13: tamaño de la pizza de un ítem del pedido (sencilla o combinada) o null si no es pizza. */
+export const tamanoDePizza = (item) => item?.combinada?.tamano ?? PIZZA_POR_ID.get(String(item?.product_retailer_id))?.tamano ?? null;
 export const precioBorde = (tipo, tamano) => precios[`Borde ${tipo} (${tamano} porciones)`] ?? null;
 
 // ---------------------------------------------------------------------------
@@ -196,7 +203,8 @@ export function asignacionesEnTexto(texto) {
  */
 export function tamanoEnTexto(texto) {
   const t = limpiar(texto);
-  const m = t.match(/\b(4|6|8|12|cuatro|seis|ocho|doce)\s*(porciones|porcion|pedazos|tajadas|pzs)\b/)
+  // v3.13: también con errores de escritura ("6 pociones", "8 porsiones").
+  const m = t.match(/\b(4|6|8|12|cuatro|seis|ocho|doce)\s*(porciones|porcion|porsiones|porsion|pociones|pocion|porcines|porciónes|pedazos|tajadas|pzs)\b/)
     ?? t.match(/\b(?:pizzas?|una|la|las|tamano)\s+de\s+(4|6|8|12|cuatro|seis|ocho|doce)\b(?!\s+sabores)/)
     ?? t.match(/\bde\s+(4|6|8|12|cuatro|seis|ocho|doce)\s*(?=$|\b(?:con|y|por|porfa|porfavor|para|mitad|combinad\w*|gracias)\b)/)
     ?? t.match(/^\s*(?:de\s+|la de\s+|una de\s+)?(4|6|8|12|cuatro|seis|ocho|doce)\s*$/);
@@ -239,6 +247,8 @@ const COMPARTIDOS = new Set([...SABORES.keys()].filter((sabor) => {
 export function hablaDePizza(texto) {
   const t = limpiar(texto);
   if (/\bpi(z|s|zz)+as?\b/.test(t)) return true;
+  // v3.13: los bordes solo van con pizza ("6 porciones con bordes de queso").
+  if (/\bbordes?\b/.test(t) && !/\bsin bordes?\b/.test(t)) return true;
   const { sabores } = saboresEnTexto(texto);
   if (quiereCombinar(texto) && sabores.length >= 1) return true;
   return sabores.length >= 2 && sabores.some((s) => !COMPARTIDOS.has(s));

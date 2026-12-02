@@ -50,12 +50,15 @@ export function leerCsv(texto) {
 
 // id del producto → image_link (del CSV de Meta)
 let fotoPorId = new Map();
+// v3.13: id del producto → descripción ("Pechuga, ensalada y papa o patacones")
+let descripcionPorId = new Map();
 let cargado = false;
 function cargar() {
   try {
     if (!existsSync(RUTA)) { console.warn('[fotos] no existe docs/catalogo-meta-la-estacion.csv: no se puede saber qué productos tienen foto (se envían todos)'); return; }
     const { filas } = leerCsv(readFileSync(RUTA, 'utf8'));
     fotoPorId = new Map(filas.filter((f) => f.id).map((f) => [f.id, f.image_link]));
+    descripcionPorId = new Map(filas.filter((f) => f.id && f.description).map((f) => [f.id, f.description]));
     cargado = fotoPorId.size > 0;
     const con = [...fotoPorId.values()].filter(enlaceValido).length;
     console.log(`[fotos] catálogo de Meta: ${con} productos con foto · ${fotoPorId.size - con} sin foto válida (no salen en carrusel ni tarjeta)`);
@@ -102,6 +105,16 @@ export function fotoEnCatalogo(id) {
   if (!cargado) return true;
   const url = fotoPorId.get(String(id));
   return enlaceValido(url) && revisadas.get(url)?.ok !== false;
+}
+
+/**
+ * v3.13: opciones a elegir del plato según su descripción en el catálogo de Meta.
+ * "Pechuga, ensalada y papa o patacones" → [["papa", "patacones"]].
+ */
+export function opcionesDe(id) {
+  const d = descripcionPorId.get(String(id));
+  if (!d) return [];
+  return d.split(/,|\s+y\s+/i).filter((seg) => /\s+o\s+/i.test(seg)).map((seg) => seg.split(/\s+o\s+/i).map((x) => x.trim().toLowerCase()).filter(Boolean));
 }
 
 /** Revisa en internet (si hace falta) las fotos de estos productos antes de armar las tarjetas. */

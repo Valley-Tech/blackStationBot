@@ -12,7 +12,7 @@ import { uploadToPublicStorage } from './awsS3Service.js';
 import { sesion, tokenFlow, nuevoPedido, obtenerSesion } from './sesiones.js';
 import { separarSaludo, esCortesia, esCancelar, esPreguntaGeneral, turnoActual, dentroDeHorario, esPeticionDeProducto } from './conversacion.js';
 import { buscarPlatos, enviarTarjetas, hablaDePlatos, textoSinFoto } from './busquedaPlatos.js';
-import { leerPedidoPizza, hablaDePizza, quiereCombinar, quiereUnSolo, saboresEnTexto, armarItem, validar, textoResumen, precioCombinada, maxSabores, repartoDe, ordenarPorPorciones, recomendaciones, tarjetaPizza, pizzaSencillaItem, bordeItem, precioBorde, BORDES, esPizza, PIZZA_POR_ID, SABORES, TAMANOS, REPARTOS, cop } from './pizzasCombinadas.js';
+import { leerPedidoPizza, hablaDePizza, quiereCombinar, quiereUnSolo, saboresEnTexto, armarItem, validar, textoResumen, precioCombinada, maxSabores, repartoDe, ordenarPorPorciones, recomendaciones, tarjetaPizza, pizzaSencillaItem, bordeItem, precioBorde, BORDES, esPizza, PIZZA_POR_ID, SABORES, TAMANOS, REPARTOS, cop, bordeDeId, tamanoDePizza } from './pizzasCombinadas.js';
 import { product_names, CATALOGOS, areaPorId, grupoPorId, precios, nombrePorId } from '../data/catalogo.js';
 import config from '../config/env.js';
 import negocio from '../config/negocio.js';
@@ -21,8 +21,8 @@ import { datosEnTexto, telefonoLocal, PAGOS, nombreLimpio } from './datosCliente
 import { tamanoEnTexto } from './pizzasCombinadas.js';
 import { pideCarta, pideMenu, pideWeb, cartasPdfPedidas, temaDelMenu, temaPizza, temaParrilla } from './menuYCartas.js';
 import { esPreguntaDeServicio, respuestaServicio } from './horaColombia.js';
-import { fotoEnCatalogo } from './fotosCatalogo.js';
-import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra } from './pedidoTexto.js';
+import { fotoEnCatalogo, opcionesDe } from './fotosCatalogo.js';
+import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra, eleccionEnTexto, fraseEleccion, tieneConector, respuestaDuplicado } from './pedidoTexto.js';
 
 // v3.9: la memoria muestra los productos por su nombre ("[Bot mostró el producto: Pizza Hawaiana (8 porciones)]").
 usarNombres((id) => nombrePorId[id] ?? id);
@@ -130,7 +130,7 @@ class MessageHandler {
           await whatsappService.markAsRead(message.id);
           return;
         }
-        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_|pg_|sf_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
+        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_|pg_|sf_|dup_|bd_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
       }
       if (isWithinBusinessHours() || message?.from === "573161763710") {
         if (message?.type === 'text') {
@@ -660,6 +660,13 @@ class MessageHandler {
         await this.menuPedido(to);
         if (autoEnvios.has(to)) this.programarEnvioAuto(to); // le damos otro rato para llenarlo
         return;
+      // v3.13: "¿Es la misma o quieres otra más?" y bordes.
+      case 'dup_misma': return this.resolverDuplicado(to, 'misma');
+      case 'dup_otra': return this.resolverDuplicado(to, 'otra');
+      case 'dup_total': return this.resolverDuplicado(to, 'total');
+      case 'bd_si': return this.bordePropuestaSi(to);
+      case 'bd_no': return this.bordeNo(to);
+      case 'bd_ver': return this.mostrarCartaPizzas(to, { tamano: sesion(to).bordePendiente?.tamano ?? null, conBebidas: false });
       case 'obs_no':
         if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
         recordar(to, { obsListas: true });
@@ -1324,6 +1331,8 @@ class MessageHandler {
   /** Arma el pedido con el carrito (nuevo, sumado al anterior o reemplazándolo) y pide confirmarlo. */
   async aplicarCarrito(to, items, modo = 'nuevo') {
     const s = sesion(to);
+    // v3.13: borde que pidió antes sin pizza → se le pone a la pizza que llega ahora.
+    items = this.ponerBordePendiente(to, items);
     let lista = items;
     if (modo === 'agregar' && s.productos?.length) {
       // v3.7: una pizza combinada no se mezcla con la misma pizza de un solo sabor (clave = id + nota).
@@ -1336,12 +1345,18 @@ class MessageHandler {
       }
       lista = [...porId.values()];
     }
+    // v3.13: cada borde va con una pizza del MISMO tamaño (nunca solo, nunca de otro tamaño).
+    const revision = this.revisarBordes(lista);
+    lista = revision.lista;
+    if (!lista.length) { s.carritoNuevo = null; s.modoCarrito = null; await this.problemaBorde(to, revision.sobran, revision.libres); return; }
     const { pedidoStr, monto } = this.resumenCarrito(lista);
     nuevoPedido(to, { productos: lista, pedidoStr, monto });
     const recordatorios = modo === 'nuevo' ? 0 : s.pedido?.recordatorios ?? 0;
     s.pedido = { estado: 'confirmar', creadoAt: Date.now(), recordatorios };
     s.carritoNuevo = null;
     s.modoCarrito = null;
+    if (revision.sobran.length) { await this.problemaBorde(to, revision.sobran, revision.libres); this.programarRecordatorio(to); return; }
+    if (s.preguntarTipoBorde) { s.preguntarTipoBorde = false; await this.preguntarBorde(to, s.bordeParaPedido?.tamano); this.programarRecordatorio(to); return; }
     // v3.7: si vienen pizzas de un solo sabor, primero "¿Deseas combinar las porciones?".
     s.comboModo = modo;
     if (await this.comboPreguntarCarrito(to)) { this.programarRecordatorio(to); return; }
@@ -1361,6 +1376,8 @@ class MessageHandler {
     if (!s.pedido) s.pedido = { estado: 'confirmar', creadoAt: Date.now(), recordatorios: 0 };
     const p = s.pedido;
     const d = datosDe(to);
+    // v3.13: pidió un borde y aún falta la pizza: se insiste antes de seguir.
+    if (this.bordePendienteVigente(to)) { await this.insistirBorde(to); return; }
     const intro = `${antes}${modo === 'agregar' ? '✅ Listo, lo agregué.\n\n' : modo === 'reemplazar' ? '✅ Listo, cambié tu pedido.\n\n' : ''}`;
     if (!['domicilio', 'restaurante'].includes(d.entrega)) {
       p.paso = 'entrega';
@@ -1370,7 +1387,9 @@ class MessageHandler {
     if (!d.obsListas && !this.observaciones(to).length) {
       p.paso = 'obs';
       const entrega = `${d.entrega === 'domicilio' ? `🛵 Para domicilio${d.direccion ? ` (${d.direccion})` : ''}` : '🏠 Para recoger en el restaurante'}${d.pago ? ` · pagas ${TEXTO_PAGO[d.pago] ?? d.pago}` : ''} 👌`;
-      await whatsappService.sendInteractiveButtons(to, `${intro}${entrega}\n\n¿Tienes alguna *observación* para la cocina? ✍️\nEscríbela aquí (ej.: _sin salsa de maíz_, _poca lechuga_) o toca *Sin observaciones*.`.slice(0, 1024), BOTONES_OBS);
+      // v3.13: si acaba de agregar o cambiar algo, se le muestra cómo quedó el pedido (antes no lo veía).
+      const lista = modo !== 'nuevo' ? `*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n` : '';
+      await whatsappService.sendInteractiveButtons(to, `${intro}${lista}${entrega}\n\n¿Tienes alguna *observación* para la cocina? ✍️\nEscríbela aquí (ej.: _sin salsa de maíz_, _poca lechuga_) o toca *Sin observaciones*.`.slice(0, 1024), BOTONES_OBS);
       return;
     }
     p.paso = 'confirmar';
@@ -1440,6 +1459,14 @@ class MessageHandler {
     const pendiente = this.pedidoPendiente(from);
     const t = String(texto ?? '').trim();
     const n = normalizar(t).replace(/[¿?¡!.,]/g, ' ').replace(/\s+/g, ' ').trim();
+    // v3.13: respuesta a "¿Es la misma o quieres otra más?" ("es una sola", "la misma", "otra").
+    if (s.dupPendiente) {
+      const r = Date.now() - s.dupPendiente.at < 30 * 60000 ? respuestaDuplicado(t) : null;
+      if (r) { await this.resolverDuplicado(from, r); return { atendido: true }; }
+      s.dupPendiente = null;
+    }
+    // v3.13: elección del plato que ya está en el pedido ("Con patacón", "la pechuga que sea con patacón").
+    if (pendiente && await this.atenderEleccion(from, t)) return { atendido: true };
     // v3.12: "¿A nombre de quién va el pedido?" (pedido sin el formulario).
     if (pendiente && p?.estado === 'datos' && p.pidiendo === 'nombre') {
       const nombre = this.nombreEnTexto(t);
@@ -1478,7 +1505,7 @@ class MessageHandler {
       // Preguntas ("y el valor", "cuánto se demora") no son observaciones (no se usa isQuestion: "que la papa venga dorada" sí es).
       const pregunta = /^(y\s+)?(que|cual|cuales|cuanto|cuanta|cuando|donde|como|por que|porque|a que hora|hay|tienen|tiene|el valor|valor|total|precio|me (dices|das) el (valor|total))\b/.test(n)
         || /\b(valor|total|precio|cuanto|demora|demoran|tarda|tardan|horario|ubicacion|nequi|daviplata|transferencia|efectivo|qr)\b/.test(n);
-      const esOtraCosa = pregunta || hablaDePlatos(t) || this.esPedidoDePizza(n) || esCancelar(t) || esCortesia(t) || /[¿?]/.test(t)
+      const esOtraCosa = pregunta || /^(con (mucho )?gusto|muchas gracias|mil gracias|gracias|vale|bueno|dale|listo|ok|okey|perfecto|super|genial)\b/.test(n) || hablaDePlatos(t) || this.esPedidoDePizza(n) || esCancelar(t) || esCortesia(t) || /[¿?]/.test(t)
         || Object.keys(datosEnTexto(t)).length || pideCarta(t) || pideMenu(t) || palabras > 25 || /^(asesor|ayuda|ubicacion|cancelar)$/.test(n);
       if (!esOtraCosa && palabras >= 1) {
         const obs = t.replace(/\s+/g, ' ').replace(/[.!]+$/, '').trim();
@@ -1539,6 +1566,15 @@ class MessageHandler {
     // ("perro ranchero") sigue mostrando la tarjeta.
     if (!items.length || !compra) return false;
     s.ultimaTarjeta = null;
+    // v3.13: los bordes no se piden solos por aquí (van con su pizza: ver aplicarCarrito).
+    // v3.13: ¿ya está en el pedido? → "¿Es la misma o quieres otra más?" (antes se sumaba sin preguntar).
+    if (this.pedidoPendiente(from)) {
+      const repetidos = items.filter((i) => !bordeDeId(i.id) && (s.productos ?? []).some((p) => String(p.product_retailer_id) === String(i.id) && !p.nota && !p.combinada));
+      if (repetidos.length) { await this.preguntarDuplicado(from, t, items, repetidos); return true; }
+    }
+    // v3.13: "una pechuga asada con patacón" → la elección va como observación para la cocina.
+    const elecciones = this.eleccionesDe(t, items);
+    if (elecciones.length) this.anotarObservaciones(from, elecciones);
     const product_items = items.map((i) => ({ product_retailer_id: i.id, quantity: i.cantidad, item_price: i.precio, currency: 'COP' }));
     if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
     await this.recibirCarrito(from, { product_items });
@@ -1678,10 +1714,19 @@ class MessageHandler {
   async procesarAdicional(to) {
     const s = sesion(to);
     const prev = s.pedido?.datos;
-    const items = s.carritoNuevo;
+    let items = s.carritoNuevo;
     if (!prev || !items?.length) {
       await whatsappService.sendMessage(to, 'No encontré tu pedido anterior 🤔. Envía el carrito de nuevo y lo tomamos como un pedido nuevo.');
       return;
+    }
+    // v3.13: un borde adicional solo si el pedido (o el adicional) tiene una pizza de ese tamaño sin borde.
+    const previos = (s.productos ?? []).map((i) => ({ ...i, previo: true }));
+    const rev = this.revisarBordes([...previos, ...items.map((i) => ({ ...i }))]);
+    if (rev.sobran.length) {
+      items = rev.lista.filter((i) => !i.previo);
+      const b = rev.sobran[0];
+      await whatsappService.sendMessage(to, `⚠️ No agregué el *Borde ${b.tipo} (${b.tamano} porciones)*: los bordes van con una pizza del *mismo tamaño* 🍕 y tu pedido no tiene una pizza de ${b.tamano} porciones sin borde.${items.length ? '' : '\nSi quieres, envía la pizza junto con su borde 😊'}`);
+      if (!items.length) { s.carritoNuevo = null; return; }
     }
     const { pedidoStr, monto } = this.resumenCarrito(items);
     const datos = { ...prev, recomendacion: [prev.recomendacion, 'ADICIONAL al pedido anterior'].filter(Boolean).join(' · ') };
@@ -1701,6 +1746,7 @@ class MessageHandler {
     s.ultimaTarjeta = null;
     // v3.11: el próximo pedido vuelve a preguntar entrega y observaciones (las de este ya van en los datos).
     olvidar(numero, 'observaciones', 'obsListas', 'entrega', 'direccion');
+    s.dupPendiente = null; s.bordePendiente = null; s.bordePropuesta = null; s.bordeParaPedido = null; // v3.13
     this.cancelarEnvioAuto(numero);
     clearTimeout(temporizadores.get(numero));
     temporizadores.delete(numero);
@@ -1714,6 +1760,7 @@ class MessageHandler {
     s.modoCarrito = null;
     s.carritoNuevo = null;
     olvidar(to, 'observaciones', 'obsListas', 'entrega', 'direccion'); // v3.11
+    s.dupPendiente = null; s.bordePendiente = null; s.bordePropuesta = null; s.bordeParaPedido = null; // v3.13
     this.cancelarEnvioAuto(to); // v3.12
     clearTimeout(temporizadores.get(to));
     temporizadores.delete(to);
@@ -1755,6 +1802,254 @@ class MessageHandler {
     }
     if (automatico) this.programarRecordatorio(to);
     return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  //  v3.13 · Mismo plato escrito otra vez y elección del plato ("con patacón")
+  // ---------------------------------------------------------------------------
+
+  /** Observaciones de elección para estos productos: ["Pechuga Asada con patacón"]. */
+  eleccionesDe(t, items) {
+    if (!tieneConector(t)) return [];
+    const out = [];
+    for (const i of items) {
+      const alt = eleccionEnTexto(t, opcionesDe(i.id));
+      if (alt) out.push(`${i.nombre} ${fraseEleccion(t, alt)}`);
+    }
+    return out;
+  }
+
+  /**
+   * "Con patacón", "la pechuga que sea con patacón", "pechuga asada con patacón" (sin pedir otra):
+   * la elección de un plato que YA está en el pedido → observación para la cocina. true si la atendió.
+   */
+  async atenderEleccion(to, t) {
+    const s = sesion(to);
+    if (!tieneConector(t) || /[¿?]/.test(t) || t.split(/\s+/).length > 14 || this.esPedidoDePizza(normalizar(t))) return false;
+    const { items, dudosos } = productosEnTexto(t);
+    // "Una pechuga asada con patacón" (con cantidad o verbo de compra) → lo decide pedidoPorTexto
+    // ("¿es la misma o quieres otra más?").
+    if (items.length && esCompra(t)) return false;
+    // "que sea con papas": "Perro Sencillo + Papas" sale por la palabra "papas", que es la elección misma.
+    const opcionesPedido = (s.productos ?? []).flatMap((p) => opcionesDe(p.product_retailer_id));
+    const nombrados = new Set(items.filter((i) => !eleccionEnTexto(i.nombre, opcionesPedido)).map((i) => String(i.id)));
+    // "la pechuga con patacón": "pechuga" es dudoso (Asada o Gratinada) → vale si una de las dos está en el pedido.
+    // "una salchipapa con papas": nombra otro plato → no es una elección de la pechuga.
+    const enPedido = new Set((s.productos ?? []).map((p) => String(p.product_retailer_id)));
+    for (const d of dudosos) {
+      if (/^(con|sin|solo con|que sea|que venga|en vez|en lugar)\b/.test(normalizar(d))) continue; // "con patacón"
+      const r = resolverPedazo(d);
+      const ids = (r.opciones ?? []).map(String).filter((id) => enPedido.has(id));
+      if (!ids.length) return false;
+      ids.forEach((id) => nombrados.add(id));
+    }
+    let hits = (s.productos ?? []).filter((p) => !p.nota && eleccionEnTexto(t, opcionesDe(p.product_retailer_id)));
+    if (nombrados.size && hits.some((p) => nombrados.has(String(p.product_retailer_id)))) hits = hits.filter((p) => nombrados.has(String(p.product_retailer_id)));
+    // Si nombra otro plato que no está en el pedido, no es una elección (es otro pedido).
+    if (!hits.length || (nombrados.size && !hits.some((p) => nombrados.has(String(p.product_retailer_id))))) return false;
+    const alt = eleccionEnTexto(t, opcionesDe(hits[0].product_retailer_id));
+    const frase = fraseEleccion(t, alt);
+    const nombres = [...new Set(hits.map((p) => nombrePorId[p.product_retailer_id] ?? p.product_retailer_id))];
+    const obs = nombres.length === 1 ? `${nombres[0]} ${frase}` : `${frase.charAt(0).toUpperCase()}${frase.slice(1)} (${nombres.join(', ')})`;
+    this.anotarObservaciones(to, [obs]);
+    await this.responderObservacion(to, [obs]);
+    return true;
+  }
+
+  /** "Ya tienes *Pechuga Asada x1* en tu pedido. ¿Es la misma o quieres otra más?" */
+  async preguntarDuplicado(to, t, items, repetidos) {
+    const s = sesion(to);
+    const actual = (id) => (s.productos ?? []).filter((p) => String(p.product_retailer_id) === String(id) && !p.nota).reduce((a, p) => a + (Number(p.quantity) || 0), 0);
+    const obs = {};
+    for (const i of items) { const alt = tieneConector(t) ? eleccionEnTexto(t, opcionesDe(i.id)) : null; if (alt) obs[i.id] = fraseEleccion(t, alt); }
+    const dup = repetidos.map((i) => ({ id: i.id, nombre: i.nombre, cantidad: i.cantidad, actual: actual(i.id) }));
+    s.dupPendiente = { items, dup, obs, at: Date.now() };
+    const d0 = dup[0];
+    const lista = dup.map((d) => `*${d.nombre} x${d.actual}*`).join(', ');
+    const mas = d0.cantidad > 1 ? `*${d0.cantidad} más*` : `*otra más*`;
+    const nota = dup.filter((d) => obs[d.id]).map((d) => `\n\n📝 Si es la misma, le anoto a la cocina: *${d.nombre} ${obs[d.id]}*.`).join('');
+    const botones = [
+      { type: 'reply', reply: { id: 'dup_misma', title: 'Es la misma ✅' } },
+      { type: 'reply', reply: { id: 'dup_otra', title: (d0.cantidad > 1 ? `Agregar ${d0.cantidad} más ➕` : 'Quiero otra más ➕').slice(0, 20) } },
+    ];
+    if (dup.length === 1 && d0.cantidad > d0.actual) botones.push({ type: 'reply', reply: { id: 'dup_total', title: `Que sean ${d0.cantidad} en total`.slice(0, 20) } });
+    await whatsappService.sendInteractiveButtons(to, `Ya tienes ${lista} en tu pedido 🛒\n¿Es *la misma* o quieres ${mas}?${nota}`.slice(0, 1024), botones);
+  }
+
+  /** Respuesta a la pregunta del plato repetido: 'misma' | 'otra' | 'total'. */
+  async resolverDuplicado(to, resp) {
+    const s = sesion(to);
+    const dp = s.dupPendiente;
+    s.dupPendiente = null;
+    if (!dp || !this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊'); return; }
+    const esDup = (id) => dp.dup.some((d) => String(d.id) === String(id));
+    const obs = [];
+    const agregar = [];
+    for (const i of dp.items) {
+      const frase = dp.obs[i.id];
+      if (!esDup(i.id)) { agregar.push(i); if (frase) obs.push(`${i.nombre} ${frase}`); continue; }
+      if (resp === 'otra') { agregar.push(i); if (frase) obs.push(`${i.cantidad > 1 ? `Las ${i.cantidad}` : 'La'} ${i.nombre} adicional ${frase}`); }
+      else if (frase) obs.push(`${i.nombre} ${frase}`);
+    }
+    if (obs.length) this.anotarObservaciones(to, obs);
+    const aItem = (i) => ({ product_retailer_id: i.id, quantity: i.cantidad, item_price: i.precio, currency: 'COP' });
+    if (resp === 'total') {
+      const lista = (s.productos ?? []).map((p) => {
+        const d = dp.dup.find((x) => String(x.id) === String(p.product_retailer_id));
+        return d && !p.nota ? { ...p, quantity: d.cantidad } : { ...p };
+      });
+      return this.aplicarCarrito(to, [...lista, ...agregar.map(aItem)], 'reemplazar');
+    }
+    if (agregar.length) { s.modoCarrito = 'agregar'; return this.recibirCarrito(to, { product_items: agregar.map(aItem) }); }
+    if (obs.length) return this.responderObservacion(to, obs);
+    if (s.pedido?.estado === 'datos') {
+      await whatsappService.sendMessage(to, '👌 Listo, tu pedido sigue igual.');
+      return this.menuPedido(to, { header: '¿Seguimos con tu pedido? 😊', body: 'Solo falta que llenes tus datos de entrega y pago. Toca *Pedido* 👇' });
+    }
+    return this.pedirConfirmacion(to, { intro: '👌 Listo, tu pedido sigue igual.\n\n' });
+  }
+
+  // ---------------------------------------------------------------------------
+  //  v3.13 · Bordes: siempre con una pizza del mismo tamaño
+  // ---------------------------------------------------------------------------
+  //
+  //  · Carrito o texto con borde y sin pizza → no entra el borde: "¿De qué sabor quieres tu pizza de
+  //    6 porciones con borde de queso?" + carta de ese tamaño (s.bordePendiente). Cuando llega la
+  //    pizza de ese tamaño (carrito o texto) se le pone el borde; mientras tanto se insiste.
+  //  · Borde de otro tamaño que la pizza (pizza de 8 + borde de 4) → no entra; se ofrece el borde
+  //    del tamaño de la pizza (s.bordePropuesta → "Sí, ponerlo" / "Sin borde").
+  //  · Más bordes que pizzas de ese tamaño → sobran y se trata igual.
+
+  bordePendienteVigente(to) {
+    const s = sesion(to);
+    const b = s.bordePendiente;
+    if (b && Date.now() - b.at < 30 * 60000) return b;
+    s.bordePendiente = null;
+    return null;
+  }
+
+  /** Separa los bordes que no tienen pizza del mismo tamaño. → { lista, sobran: [{tipo,tamano,cantidad}], libres: {tamaño: n} } */
+  revisarBordes(lista) {
+    const pizzas = {};
+    const bordes = {};
+    for (const i of lista) {
+      const t = tamanoDePizza(i);
+      if (t) pizzas[t] = (pizzas[t] ?? 0) + (Number(i.quantity) || 1);
+      const b = bordeDeId(i.product_retailer_id);
+      if (b) bordes[b.tamano] = (bordes[b.tamano] ?? 0) + (Number(i.quantity) || 1);
+    }
+    const limpia = lista.map((i) => ({ ...i }));
+    const sobran = [];
+    for (const [tam, n] of Object.entries(bordes)) {
+      let exceso = n - (pizzas[tam] ?? 0);
+      for (let k = limpia.length - 1; k >= 0 && exceso > 0; k -= 1) { // se quitan primero los últimos que llegaron
+        const b = bordeDeId(limpia[k].product_retailer_id);
+        if (!b || String(b.tamano) !== String(tam)) continue;
+        const quita = Math.min(exceso, Number(limpia[k].quantity) || 1);
+        limpia[k].quantity = (Number(limpia[k].quantity) || 1) - quita;
+        exceso -= quita;
+        sobran.push({ tipo: b.tipo, tamano: b.tamano, cantidad: quita });
+      }
+    }
+    const final = limpia.filter((i) => Number(i.quantity) > 0);
+    const libres = {};
+    for (const [tam, n] of Object.entries(pizzas)) {
+      const usados = final.filter((i) => String(bordeDeId(i.product_retailer_id)?.tamano) === String(tam)).reduce((a, i) => a + (Number(i.quantity) || 1), 0);
+      if (n - usados > 0) libres[tam] = n - usados;
+    }
+    return { lista: final, sobran, libres };
+  }
+
+  /** Pizza que llega (carrito o texto) y había un borde esperando: se le pone (o se ofrece si es de otro tamaño). */
+  ponerBordePendiente(to, items) {
+    const s = sesion(to);
+    const bp = this.bordePendienteVigente(to);
+    if (!bp) return items;
+    const pizzas = items.filter((i) => tamanoDePizza(i));
+    if (!pizzas.length) return items;
+    s.bordePendiente = null;
+    if (items.some((i) => bordeDeId(i.product_retailer_id))) return items; // ya trae su borde
+    const tam = pizzas.some((i) => tamanoDePizza(i) === bp.tamano) ? bp.tamano : (bp.tamano ?? tamanoDePizza(pizzas[0]));
+    const cuantas = pizzas.filter((i) => tamanoDePizza(i) === tam).reduce((a, i) => a + (Number(i.quantity) || 1), 0) || 1;
+    if (!bp.tipo) { s.bordeParaPedido = { tamano: tamanoDePizza(pizzas[0]), cantidad: 1 }; s.preguntarTipoBorde = true; return items; }
+    const item = bordeItem(bp.tipo, tam, Math.min(bp.cantidad || 1, cuantas));
+    return item ? [...items, item] : items; // si es de otro tamaño, revisarBordes lo cambia por una propuesta
+  }
+
+  /** Bordes que no pudieron entrar: propuesta del tamaño correcto o pedir la pizza. */
+  async problemaBorde(to, sobran, libres) {
+    const s = sesion(to);
+    const b = sobran[0];
+    const tamLibre = Object.keys(libres).map(Number).find((t) => libres[t] > 0);
+    if (tamLibre) {
+      const cantidad = Math.min(b.cantidad, libres[tamLibre]);
+      const precio = precioBorde(b.tipo, tamLibre);
+      s.bordePropuesta = { tipo: b.tipo, tamano: tamLibre, cantidad, at: Date.now() };
+      await whatsappService.sendInteractiveButtons(to, `⚠️ El borde debe ser del *mismo tamaño* de la pizza 🍕\nTu pizza es de *${tamLibre} porciones* y el borde es de *${b.tamano} porciones*, así que no lo agregué.\n\n¿Le pongo el *Borde ${b.tipo} (${tamLibre} porciones)*${precio ? ` (${cop(precio)})` : ''}?`.slice(0, 1024), [
+        { type: 'reply', reply: { id: 'bd_si', title: 'Sí, ponerlo ✅' } },
+        { type: 'reply', reply: { id: 'bd_no', title: 'Sin borde ✖️' } },
+      ]);
+      return;
+    }
+    s.bordePendiente = { tipo: b.tipo, tamano: b.tamano, cantidad: b.cantidad, at: Date.now() };
+    s.pizzaBorrador = { sabor: null, tamano: b.tamano, borde: { pide: true, tipo: b.tipo }, cantidad: 1, at: Date.now() };
+    this.notarPizza(to, { tamano: b.tamano });
+    if (this.pedidoPendiente(to)) s.modoCarrito = 'agregar';
+    await this.insistirBorde(to, { carta: true });
+  }
+
+  /** "Los bordes van con una pizza del mismo tamaño. ¿De qué sabor quieres tu pizza de 6 porciones con borde de queso?" */
+  async insistirBorde(to, { carta = false } = {}) {
+    const b = this.bordePendienteVigente(to);
+    if (!b) return;
+    const borde = b.tipo ? `*borde de ${b.tipo.toLowerCase()}*` : '*borde*';
+    const tam = b.tamano ? ` de *${b.tamano} porciones*` : '';
+    const texto = `🍕 Los bordes no se venden solos: van con una pizza del mismo tamaño.\n¿De qué *sabor* quieres tu pizza${tam} con ${borde}?${b.tamano ? '' : ' ¿Y de cuántas porciones?'}\n\nElígela en la carta 👇 o escríbeme el sabor (ej.: _hawaiana_).`;
+    await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), [
+      { type: 'reply', reply: { id: 'bd_ver', title: `Ver pizzas${b.tamano ? ` de ${b.tamano}` : ''} 🍕`.slice(0, 20) } },
+      { type: 'reply', reply: { id: 'bd_no', title: 'Sin borde ✖️' } },
+    ]);
+    if (carta) await this.mostrarCartaPizzas(to, { tamano: b.tamano ?? null, conBebidas: false });
+  }
+
+  /** "con borde de queso" escrito sin sabor: a la pizza del pedido o se pide la pizza. */
+  async bordePorTexto(to, { tipo = null, tamano = null, cantidad = 1 } = {}) {
+    const s = sesion(to);
+    const { libres } = this.pedidoPendiente(to) ? this.revisarBordes(s.productos ?? []) : { libres: {} };
+    const tamLibres = Object.keys(libres).map(Number);
+    if (tamLibres.length) {
+      // Hay pizzas sin borde en el pedido: se le pone (si dijo otro tamaño, revisarBordes lo propone bien).
+      const tam = tamano ?? tamLibres[0];
+      if (!tipo) { s.bordeParaPedido = { tamano: tamLibres.includes(tam) ? tam : tamLibres[0], cantidad: 1 }; return this.preguntarBorde(to, s.bordeParaPedido.tamano); }
+      const item = bordeItem(tipo, tam, Math.min(cantidad || 1, libres[tam] ?? 1));
+      if (item) return this.aplicarCarrito(to, [item], 'agregar');
+    }
+    s.bordePendiente = { tipo, tamano, cantidad: cantidad || 1, at: Date.now() };
+    s.pizzaBorrador = { sabor: null, tamano, borde: { pide: true, tipo }, cantidad: 1, at: Date.now() };
+    if (tamano) this.notarPizza(to, { tamano });
+    if (this.pedidoPendiente(to)) s.modoCarrito = 'agregar';
+    return this.insistirBorde(to, { carta: true });
+  }
+
+  async bordePropuestaSi(to) {
+    const s = sesion(to);
+    const bp = s.bordePropuesta;
+    s.bordePropuesta = null;
+    const item = bp ? bordeItem(bp.tipo, bp.tamano, bp.cantidad) : null;
+    if (!item) return this.bordeNo(to);
+    return this.aplicarCarrito(to, [item], this.pedidoPendiente(to) ? 'agregar' : 'nuevo');
+  }
+
+  /** "Sin borde": se olvida el borde y sigue el pedido. */
+  async bordeNo(to) {
+    const s = sesion(to);
+    s.bordePropuesta = null;
+    s.bordePendiente = null;
+    s.bordeParaPedido = null;
+    if (s.pizzaBorrador?.borde) s.pizzaBorrador.borde = { pide: false, tipo: null };
+    if (!this.pedidoPendiente(to)) { await whatsappService.sendMessage(to, 'Listo 👌 ¿Qué pizza te gustaría? Escríbeme el sabor y el tamaño, o toca *Pedir* 😊'); return; }
+    if (await this.comboPreguntarCarrito(to)) return;
+    return this.pedirConfirmacion(to);
   }
 
   // ---------------------------------------------------------------------------
@@ -2069,6 +2364,12 @@ class MessageHandler {
       await this.preguntarSencillaOCombinada(from);
       return true;
     }
+    // v3.13: borde sin sabor ("6 porciones con bordes de queso", "agrégale borde de queso"): a la pizza del
+    // pedido (mismo tamaño) o, si no hay pizza, se pregunta el sabor (no se vende el borde solo).
+    if (leido.borde.pide && !leido.sabores.length && !leido.ambiguos.length) {
+      await this.bordePorTexto(from, { tipo: leido.borde.tipo, tamano: leido.tamano ?? b?.tamano ?? null, cantidad: leido.cantidad });
+      return true;
+    }
     // 4. No dijo sabor ("quiero una pizza", "pizza de 12 porciones", "no sale la pizza que deseo"): la carta de pizzas.
     s.pizzaBorrador = { sabor: null, tamano, borde, cantidad: leido.cantidad, at: Date.now() };
     if (leido.unSolo) this.notarPizza(from, { tamano, decision: 'uno' }); // "una pizza de un solo sabor" (aún sin sabor)
@@ -2126,6 +2427,13 @@ class MessageHandler {
     if (!BORDES.includes(tipo)) return;
     if (s.pizza1) { s.pizza1.borde = { pide: true, tipo }; return this.pizza1Siguiente(to); }
     if (s.combo) { s.combo.borde = { pide: true, tipo }; return this.comboSiguientePaso(to); }
+    // v3.13: borde para una pizza que ya está en el pedido.
+    if (s.bordeParaPedido) {
+      const { tamano, cantidad } = s.bordeParaPedido;
+      s.bordeParaPedido = null;
+      const item = bordeItem(tipo, tamano, cantidad || 1);
+      if (item) return this.aplicarCarrito(to, [item], this.pedidoPendiente(to) ? 'agregar' : 'nuevo');
+    }
   }
 
   // ---- Pizza de UN sabor pedida por texto ----------------------------------------------------

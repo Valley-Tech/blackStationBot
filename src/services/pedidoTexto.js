@@ -159,6 +159,22 @@ export function resolverPedazo(pedazo) {
  * Pedido escrito → { items: [{ id, nombre, cantidad, precio }], dudosos: [pedazo], nada: [pedazo] }.
  * Divide por comas, " y ", " más ", saltos de línea ("una picada para 4 y 2 coca colas personales").
  */
+/**
+ * v3.13: "una salchipapa con papas", "una pechuga asada con patacón": lo que va después de "con"/"sin"
+ * es un agregado o una elección, no otro producto (antes "con papas" sacaba la Porción de Papa o el
+ * Perro Sencillo + Papas). Se usa el texto completo solo si el producto lleva esas palabras en el
+ * nombre ("brownie con helado", "agua con gas", "perro sencillo con papas").
+ */
+function resolverConAgregado(pedazo) {
+  const partes = pedazo.split(/\s+(?:con|sin)\s+/);
+  const completo = resolverPedazo(pedazo);
+  if (partes.length < 2) return completo;
+  const cola = partes.slice(1).join(' ').split(/\s+/).filter((w) => w.length >= 3).map((w) => w.replace(/(es|s)$/, ''));
+  if (completo.estado === 'ok' && cola.some((w) => normalizar(completo.nombre).includes(w)) && partes[0].split(/\s+/).some((w) => w.length >= 4 && normalizar(completo.nombre).includes(w.replace(/(es|s)$/, '')))) return completo;
+  const cabeza = resolverPedazo(partes[0]);
+  return cabeza.estado === 'nada' ? completo : cabeza;
+}
+
 export function productosEnTexto(texto) {
   const t = normalizar(texto).replace(/[¿?¡!]/g, ' ');
   const pedazos = t.split(/\n|,|;|\s+\+\s+|\s+(?:y|mas|tambien|ademas|con)\s+(?=(?:un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|\d{1,2})\b)/).map((p) => p.trim()).filter(Boolean);
@@ -166,7 +182,7 @@ export function productosEnTexto(texto) {
   const dudosos = [];
   const nada = [];
   for (const p of pedazos) {
-    const r = resolverPedazo(p);
+    const r = resolverConAgregado(p);
     if (r.estado === 'ok') {
       const ya = items.find((i) => i.id === r.id);
       if (ya) ya.cantidad += r.cantidad; else items.push({ id: r.id, nombre: r.nombre, cantidad: r.cantidad, precio: r.precio });
@@ -174,4 +190,46 @@ export function productosEnTexto(texto) {
     else nada.push(p);
   }
   return { items, dudosos, nada };
+}
+
+// ---------------------------------------------------------------------------
+//  v3.13 · Elección del plato ("con patacón") y "¿es la misma u otra más?"
+// ---------------------------------------------------------------------------
+
+const raiz = (w) => normalizar(w).replace(/(es|s)$/, '');
+const palabrasDe = (t) => normalizar(t).replace(/[^a-z0-9ñ\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 4).map(raiz);
+
+/**
+ * ¿El texto elige una de las opciones del plato? opciones = [["papa", "patacones"]].
+ * "con patacón" → "patacones"; "que sea con papas" → "papa"; nada → null.
+ */
+export function eleccionEnTexto(texto, opciones = []) {
+  const palabras = palabrasDe(texto);
+  for (const grupo of opciones) {
+    for (const alt of grupo) {
+      const ws = palabrasDe(alt);
+      if (ws.length && ws.some((a) => palabras.some((p) => p === a || (p.length >= 5 && a.startsWith(p)) || (a.length >= 5 && p.startsWith(a))))) return alt;
+    }
+  }
+  return null;
+}
+
+/** "Una pechuga asada con patacón por favor" → "con patacón" (la parte que la cocina debe leer). */
+export function fraseEleccion(texto, alternativa) {
+  const t = String(texto ?? '').replace(/\s+/g, ' ').trim();
+  const m = t.match(/\b(s[oó]lo con|solamente con|pero con|que sea con|que venga con|que sea|que venga|con|en vez de|en lugar de|cambiar|cambia)\b.*$/i);
+  const frase = (m ? m[0] : `con ${alternativa}`).replace(/[\s,.!]*(por ?favor|porfa|porfis|gracias|xfa|xf)[\s.!]*$/i, '').replace(/[.!\s]+$/, '').trim();
+  return frase.charAt(0).toLowerCase() + frase.slice(1);
+}
+
+/** ¿Tiene una palabra de elección ("con", "en vez de", "que sea")? (sin ella, "papas" puede ser otro plato) */
+export const tieneConector = (texto) => /\b(con|s[oó]lo con|en vez de|en lugar de|que sea|que venga|cambiar|cambia)\b/i.test(String(texto ?? ''));
+
+/** Respuesta a "¿Es la misma o quieres otra más?": 'misma' | 'otra' | null. */
+export function respuestaDuplicado(texto) {
+  const n = normalizar(texto).replace(/[¿?¡!.,]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/^(no|nop|no no)?\s*(es |son |era |eran )?(la misma|el mismo|lo mismo|las mismas|los mismos|misma|mismo|una sola|uno solo|una nada mas|solo una|solo uno|sola una|solamente una|solamente uno|nada mas una|nada mas uno|una no mas|es una|es uno|no otra|no quiero otra|no mas|ninguna mas|no,? (es )?la misma|no,? solo una)( sola| solo)?( no mas)?( por favor| porfa| gracias)?$/.test(n)) return 'misma';
+  if (/^(no)$/.test(n)) return 'misma';
+  if (/^(si,? )?(otra|otro|otra mas|otro mas|una mas|uno mas|quiero otra|quiero otro|son dos|son 2|dos|2|adicional|otra adicional|si otra|si,? otra mas|agregala|agregalo|agregame otra|me das otra|me regalas otra)( por favor| porfa)?$/.test(n)) return 'otra';
+  return null;
 }
