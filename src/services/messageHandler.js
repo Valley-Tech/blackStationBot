@@ -962,7 +962,7 @@ class MessageHandler {
   }
 
   async sendMediaQR(to) {
-    const mediaUrl = 'https://micarta.s3.us-east-1.amazonaws.com/QR-La+Estacion.jpeg';
+    const mediaUrl = 'https://micarta.s3.us-east-1.amazonaws.com/LaEstacion/QR-La+Estacion.jpeg';
     const caption = '¡Envíanos el comprobante de la transferencia (captura) para confirmar tu pedido 😊!';
     const type = 'image';
 
