@@ -23,7 +23,7 @@ export default {
   telefonos: { parrilla: '573224993245', pizzeria: '573113509246' },
 
   // Cuentas para transferencia. ⚠️ completar con las del restaurante.
-  cuentasBancarias: '🏦Cuentas bancarias:\n\n*Bancolombia Ahorros:* 70400023806 - Jorge Ariza',
+  cuentasBancarias: '🏦Cuentas bancarias:\n\n*Bancolombia Ahorros:* 70400023806 - Jorge Ariza\n🔑*LLave-BreB:* 0030732986',
 
   // Ubicación. Dirección del RUT; las coordenadas van en Railway (UBICACION_LAT y UBICACION_LNG):
   // Google Maps → clic derecho sobre el local → clic en los números (se copian "lat, lng").
