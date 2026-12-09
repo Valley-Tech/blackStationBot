@@ -22,7 +22,7 @@ import { tamanoEnTexto } from './pizzasCombinadas.js';
 import { pideCarta, pideMenu, pideWeb, cartasPdfPedidas, temaDelMenu, temaPizza, temaParrilla } from './menuYCartas.js';
 import { esPreguntaDeServicio, respuestaServicio } from './horaColombia.js';
 import { fotoEnCatalogo, opcionesDe } from './fotosCatalogo.js';
-import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra, eleccionEnTexto, fraseEleccion, tieneConector, respuestaDuplicado } from './pedidoTexto.js';
+import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra, eleccionEnTexto, fraseEleccion, tieneConector, respuestaDuplicado, esConfirmacion, esperarConfirmacion } from './pedidoTexto.js';
 
 // v3.9: la memoria muestra los productos por su nombre ("[Bot mostró el producto: Pizza Hawaiana (8 porciones)]").
 usarNombres((id) => nombrePorId[id] ?? id);
@@ -68,9 +68,9 @@ const BOTONES_ENTREGA = [
   { type: 'reply', reply: { id: 'ent_rec', title: 'Recoger 🏠' } },
   { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
 ];
+// v3.14: solo "Sin observaciones" (el "Agregar más" distraía de lo importante: las indicaciones del pedido).
 const BOTONES_OBS = [
   { type: 'reply', reply: { id: 'obs_no', title: 'Sin observaciones ✅' } },
-  { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
 ];
 
 // v3.12: pedido sin el formulario (cliente que no abre el Flow): datos que faltan y "Enviar así".
@@ -598,7 +598,7 @@ class MessageHandler {
     if (carta) {
       if (await this.enviarCartasPdf(from, cartasPdfPedidas(t))) { await avisoCombo(); return true; }
       if (dePizzas) return cartaPizzas();          // sin el PDF de la pizzería: la carta de pizzas del catálogo
-      await this.menuCartas(from);
+      await this.menuPrincipal(from); // v3.14: la lista completa una vez por turno
       return true;
     }
     // "menú …"
@@ -610,7 +610,7 @@ class MessageHandler {
     }
     const key = tema ? this.cartaPorTexto(tema) : null;
     if (key) { await this.handleMenuOption(from, `cat:${key}`); return true; }
-    if (temaParrilla(tema)) { await this.menuCartas(from); return true; }
+    if (temaParrilla(tema)) { await this.menuPrincipal(from); return true; } // v3.14: una vez por turno
     await this.catalogo(from);
     return true;
   }
@@ -633,6 +633,13 @@ class MessageHandler {
       case 'ped_ok': return this.confirmarPedido(to);
       case 'ped_mas': return this.prepararCarrito(to, 'agregar');
       case 'ped_cambiar': return this.prepararCarrito(to, 'reemplazar');
+      case 'ped_seguir': { // v3.14: "Seguir con mi pedido" (desde "¿Qué más quieres agregar?")
+        const s = sesion(to);
+        if (!this.pedidoPendiente(to)) return whatsappService.sendMessage(to, 'No encontré un pedido pendiente 🤔. Escríbeme qué quieres pedir o toca *Pedir* 😊');
+        s.modoCarrito = null;
+        if (s.pedido) s.pedido.ultimoRecordatorioAt = 0;
+        return s.pedido?.estado === 'confirmar' ? this.pedirConfirmacion(to) : this.recordarPedido(to);
+      }
       case 'cart_sumar': return this.usarCarritoNuevo(to, 'agregar');
       case 'cart_reemplazar': return this.usarCarritoNuevo(to, 'reemplazar');
       case 'ad_si': return this.procesarAdicional(to);
@@ -687,7 +694,11 @@ class MessageHandler {
     }
     switch (option) {
       case 'option_1':
-        await this.menuCartas(to);
+        // v3.14: la lista "¿Qué se te antoja hoy?" sale UNA vez por turno; después, solo lo que pida.
+        await this.menuPrincipal(to);
+        break;
+      case 'ver_carta':
+        if (!(await this.enviarCartasPdf(to, []))) await this.menuCartas(to);
         break;
       case 'option_2':
         await this.sendMediaEvento(to);
@@ -1462,6 +1473,19 @@ class MessageHandler {
       if (r) { await this.resolverDuplicado(from, r); return { atendido: true }; }
       s.dupPendiente = null;
     }
+    // v3.14: "confirmo", "así está bien", "envíalo" → el pedido se envía con los datos que ya dio (o se le
+    // piden por el chat los que falten). "sí", "ok", "listo" valen justo después del resumen. Mientras arma
+    // una pizza (combinada, de un sabor o el borde) manda esa conversación: "confirmo" es para la pizza.
+    const armandoPizza = Boolean(s.combo || s.pizza1 || s.bordePendiente);
+    if (!armandoPizza && esConfirmacion(t, { debil: pendiente && p?.estado === 'confirmar' && p?.paso === 'confirmar' })) {
+      await this.confirmarPorTexto(from, t);
+      return { atendido: true };
+    }
+    // "no lo confirmes todavía", "espera", "ya te confirmo" → queda pendiente (no es una observación).
+    if (pendiente && !armandoPizza && esperarConfirmacion(t)) {
+      await whatsappService.sendMessage(from, 'Listo 👌 Tu pedido queda pendiente. Cuando quieras, escríbeme *confirmo* y lo envío a la cocina 😊');
+      return { atendido: true };
+    }
     // v3.13: elección del plato que ya está en el pedido ("Con patacón", "la pechuga que sea con patacón").
     if (pendiente && await this.atenderEleccion(from, t)) return { atendido: true };
     // v3.12: "¿A nombre de quién va el pedido?" (pedido sin el formulario).
@@ -1689,10 +1713,14 @@ class MessageHandler {
       return;
     }
     s.modoCarrito = modo;
-    await whatsappService.sendMessage(to, modo === 'agregar'
-      ? 'Perfecto 👌 Elige lo que quieras agregar y envía el carrito 🛒 (o escríbeme qué más quieres): lo sumo a tu pedido.'
-      : 'Claro 👌 Arma tu carrito 🛒 con el pedido como lo quieres y envíalo: reemplazo el anterior.\n\n💡 En el carrito puedes cambiar cantidades o quitar productos antes de enviarlo.');
-    await this.menuCartas(to);
+    // v3.14: "Agregar más" ya no repite la lista de cartas: se le pregunta qué quiere y se le muestra solo
+    // eso (carrusel o la carta de esa categoría). La lista completa solo sale si aún no la vio en este turno.
+    if (modo === 'agregar') {
+      await this.ofrecerMas(to);
+    } else {
+      await whatsappService.sendMessage(to, 'Claro 👌 Arma tu carrito 🛒 con el pedido como lo quieres y envíalo: reemplazo el anterior.\n\n💡 En el carrito puedes cambiar cantidades o quitar productos antes de enviarlo. También puedes escribirme cómo lo quieres.');
+      if (!this.menuYaVisto(to)) await this.menuCartas(to);
+    }
     this.programarRecordatorio(to);
   }
 
@@ -2182,6 +2210,92 @@ class MessageHandler {
     autoEnvios.delete(to);
   }
 
+  // ===========================================================================
+  //  v3.14 · Confirmación por texto y lista de cartas una sola vez por turno
+  // ===========================================================================
+
+  /**
+   * "confirmo", "así está bien", "envíalo", "hagan el pedido"… (pedidoTexto.esConfirmacion).
+   * Con el pedido pendiente se envía YA sin el formulario (Sheets, Loggro, aviso a NOTIFY_NUMBERS y
+   * cobro) con lo que el cliente dio en el chat: domicilio o recoger, pago y nombre (del perfil de
+   * WhatsApp o escrito); el celular sale de su número. Si falta algo, se le pide aquí mismo y el pedido
+   * sale apenas lo responda. Nunca pasa por la IA (que podía contestar "¡Pedido confirmado!" sin que el
+   * pedido llegara a la cocina).
+   */
+  async confirmarPorTexto(to, t) {
+    const s = sesion(to);
+    const p = s.pedido;
+    if (!this.pedidoPendiente(to)) {
+      const enviado = p?.estado === 'enviado' && Date.now() - (p.ultimoAt ?? p.enviadoAt ?? 0) < 3 * 3600 * 1000;
+      await whatsappService.sendMessage(to, enviado
+        ? `Tu pedido ya está en la cocina 👨‍🍳✅\n\n${s.pedidoStr}`
+        : 'Aún no tengo un pedido tuyo para confirmar 🤔. Escríbeme qué quieres pedir (ej.: _una salchipapa especial y una coca cola_) o envía tu carrito 🛒 😊');
+      return true;
+    }
+    // Lo que venga en el mismo mensaje: "confirmo, pago en efectivo", "confirmo, sin cebolla".
+    const anotados = datosEnTexto(t);
+    if (Object.keys(anotados).length) recordar(to, anotados);
+    const { observaciones } = observacionesEnTexto(t);
+    if (observaciones.length) this.anotarObservaciones(to, observaciones);
+    recordar(to, { obsListas: true }); // confirmar = no hay más observaciones
+    this.cancelarEnvioAuto(to);
+    if (!config.PEDIDO_SIN_FLOW) {
+      // Sin el envío por chat: como el botón "Confirmar pedido" (se abre el formulario).
+      if (p.estado === 'confirmar' && p.paso !== 'confirmar') return this.pedirConfirmacion(to);
+      return p.estado === 'confirmar' ? this.confirmarPedido(to) : this.menuPedido(to);
+    }
+    p.estado = 'datos';
+    p.porTexto = true;
+    const faltan = this.faltanSinFlow(to);
+    if (faltan.length) {
+      const NOMBRES = { entrega: 'si es a domicilio o para recoger', pago: 'cómo vas a pagar', nombre: 'tu nombre' };
+      const lista = faltan.map((f) => NOMBRES[f]);
+      const texto = lista.length > 1 ? `${lista.slice(0, -1).join(', ')} y ${lista.at(-1)}` : lista[0];
+      await this.pedirDatoSinFlow(to, faltan[0], { intro: `¡Perfecto! 👌 Para enviar tu pedido a la cocina solo me falta saber ${texto}.\n\n` });
+      this.programarRecordatorio(to);
+      return true;
+    }
+    await this.enviarPedidoSinFlow(to);
+    return true;
+  }
+
+  /** v3.14: ¿ya vio la lista de cartas en este turno? (la primera vez la marca como vista y responde false). */
+  menuYaVisto(to) {
+    const s = sesion(to);
+    const turno = turnoActual() ?? 'fuera';
+    if (s.menuTurno === turno) return true;
+    s.menuTurno = turno;
+    return false;
+  }
+
+  /**
+   * v3.14: "Pedir" (botón o texto) y "carta" sin PDF. La lista "¿Qué se te antoja hoy?" sale una sola vez
+   * por turno, como la bienvenida; las siguientes veces no se repite (el cliente se perdía de su pedido):
+   * se le pregunta qué más quiere.
+   */
+  async menuPrincipal(to) {
+    if (!this.menuYaVisto(to)) return this.menuCartas(to);
+    return this.ofrecerMas(to);
+  }
+
+  /**
+   * v3.14: "¿Qué más quieres agregar?" sin repetir la lista. El cliente escribe lo que quiere ("una
+   * gaseosa", "una malteada") y ve solo esas opciones (carrusel o la carta de esa categoría).
+   */
+  async ofrecerMas(to) {
+    const s = sesion(to);
+    const pendiente = this.pedidoPendiente(to);
+    if (pendiente) s.modoCarrito = 'agregar'; // el próximo carrito se suma
+    const texto = pendiente
+      ? `*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n¿Qué más quieres agregar? ✍️ Escríbemelo (ej.: _una gaseosa_, _una malteada_) y te muestro las opciones, o envía el carrito 🛒: lo sumo a tu pedido.`
+      : '¿Qué se te antoja? 😋 Escríbeme el plato o lo que buscas (ej.: _salchipapa_, _pizza de 8_, _una malteada_) y te muestro las opciones.';
+    const botones = [{ type: 'reply', reply: { id: 'si', title: 'Bebidas y postres' } }];
+    botones.push(pendiente
+      ? { type: 'reply', reply: { id: 'ped_seguir', title: 'Seguir con mi pedido' } }
+      : { type: 'reply', reply: { id: 'ver_carta', title: 'Ver las cartas 📄' } });
+    await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), botones);
+  }
+
   /** flow.js (pantalla DETAILS): lo que alcanzó a llenar, por si no confirma el resumen. */
   flowParcial(numero, data) {
     const p = obtenerSesion(numero)?.pedido;
@@ -2205,7 +2319,7 @@ class MessageHandler {
     if (!palabras.length || palabras.length > 5 || n.length > 40) return '';
     // (Sin hablaDePlatos: "María" o "Mariana" se parecen a nombres de platos; sí se descarta un pedido: "una salchipapa".)
     if (/[¿?]/.test(String(texto)) || /^(cuanto|cuanta|que|como|donde|cuando|cual|por que|porque|a que|hay|tienen|y el)\b/.test(n)) return '';
-    if (/\d/.test(t) || sinObservaciones(t) || esCancelar(t) || esCortesia(t) || esCompra(t) || this.esPedidoDePizza(n) || Object.keys(datosEnTexto(t)).length) return '';
+    if (/\d/.test(t) || esConfirmacion(t, { debil: true }) || sinObservaciones(t) || esCancelar(t) || esCortesia(t) || esCompra(t) || this.esPedidoDePizza(n) || Object.keys(datosEnTexto(t)).length) return '';
     if (/^(si|no|ok|listo|gracias|hola|buenas|buenos dias|buenas tardes|buenas noches|domicilio|recoger|efectivo|transferencia|nequi|qr|cancelar|asesor|menu|carta|pedido)$/.test(n)) return '';
     return t.split(' ').map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
   }
