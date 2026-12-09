@@ -344,9 +344,6 @@ class MessageHandler {
     const buttons = [
       {
         type: 'reply', reply: { id: 'si', title: 'Sí ✅' }
-      },
-      {
-        type: 'reply', reply: { id: 'option_1', title: 'Ver otra carta 📋' }
       }
     ];
 
