@@ -6,6 +6,7 @@ import { enviarPedidoALoggro } from './loggroService.js';
 import { saveUserDataByNumber } from './googleSheetsService.js';
 import { logAxiosError } from './printDetailError.js';
 import { reportarFalla } from './reportarFallas.js';
+import { marcarAusencia } from './escribiendo.js';
 import { esDomicilio, valorDomicilio, entregaTexto, variablesReserva, horaReserva, fechaReserva } from './datosFlow.js';
 import { downloadImageFromMeta } from './httpRequest/sendToWhatsApp.js';
 import { uploadToPublicStorage } from './awsS3Service.js';
@@ -152,6 +153,8 @@ class MessageHandler {
           await this.recibirComprobante(message);
         }
       } else {
+        // v3.15: fuera del horario la respuesta es el mensaje de ausencia: "escribiendo…" máx. 3 s.
+        marcarAusencia(from);
         // v3.10: fuera de horario también: "¿hay servicio?" con la hora real, y "menú" / "carta".
         if (message?.type === 'text') {
           const texto = String(message.text?.body ?? '').trim();
