@@ -92,7 +92,7 @@ export function observacionesEnTexto(texto) {
 }
 
 /** "No", "ninguna", "así está bien", "nada" → el cliente no tiene observaciones. */
-export const sinObservaciones = (texto) => /^(no+|nop|nope|ninguna|ninguno|nada|ningun[ao]?|no gracias|no señor[ae]?|no senor[ae]?|asi esta bien|asi esta perfecto|asi|normal|todo normal|todo bien|como viene|como venga|sin observaciones|sin observacion|sin recomendaciones|no tengo|no hay|ok|listo|dale|perfecto|esta bien|no,? (gracias|asi esta bien|ninguna|nada))[\s!.👍🙏😊]*$/.test(normalizar(texto));
+export const sinObservaciones = (texto) => /^(no+|nop|nope|ninguna|ninguno|nada|ningun[ao]?|no gracias|no señor[ae]?|no senor[ae]?|asi esta bien|asi esta perfecto|asi|normal|todo normal|todo bien|como viene|como venga|sin observaciones|sin observacion|sin recomendaciones|no tengo|no hay|ok|listo|dale|perfecto|esta bien|no,? (gracias|asi esta bien|ninguna|nada|solo eso|nada mas|eso es todo|es todo)|solo eso|solamente eso|nada mas|eso es todo|es todo|eso seria todo|seria todo|eso no mas|asi no mas|no,? asi no mas)[\s!.👍🙏😊]*$/.test(normalizar(texto));
 
 // ---------------------------------------------------------------------------
 //  Pedido escrito
@@ -250,9 +250,15 @@ const CONFIRMA = [
   /\b(?:hacer|haz|has|hagan|haga|hagame|hazme|hagamos|realiza|realizar|realicen|enviar|envia|envien|envie|enviame|mandar|manda|manden|mande|mandame|pasar|pasa|pasen|montar|monta|monten|meter|mete|metan|procesar|procesa|procesen|tramitar|tramita|tramiten|despachar|despacha|despachen)\s+(?:el|mi|este|ese|nuestro)\s+pedido\b/,
   /\b(?:proceda|procedan|procede|proceder|adelante|hagale pues|hagale|dale pues|de una vez|enviar ya|manda ya|envialo ya|mandalo ya)\b/,
   /\bpedido (?:confirmado|listo|aprobado)\b/,
+  // v3.16: "así lo quiero", "lo quiero así", "todo ok", "pídelo", "pásalo a la cocina".
+  /\b(?:asi|tal cual|tal como esta) (?:lo|la|los|las) (?:quiero|queremos|quisiera|pido|pedimos|dejo|dejamos)\b/,
+  /\b(?:lo|la|los|las) (?:quiero|queremos|dejo|dejamos) (?:asi|tal cual)\b/,
+  /\btodo (?:ok|okay|okey|oki|listo|good|bien asi)\b/,
+  /\b(?:pide|pidan|pida|pideme|pidanme)(?:lo|la|los|las)\b/,
+  /\b(?:envia|envie|envien|manda|mande|manden|pasa|pase|pasen|mete|metan|monta|monten|pide|pidan|lleva|lleven)\w*\s+(?:ya\s+)?(?:a|para)\s+(?:la\s+)?cocina\b/,
 ];
 // Solo cuando el bot acaba de preguntar "¿Está todo bien? / ¿Lo confirmamos?".
-const CONFIRMA_DEBIL = /^(?:si+|sip|sii|claro|claro que si|si claro|si senor|si senora|ok+|okey|okay|oki|listo|dale|de una|va|vale|perfecto|perfecta|correcto|exacto|eso es|eso|asi|asi es|si asi|si,? (?:asi|esta bien|todo bien|correcto|perfecto|listo|dale|de una)|todo bien|esta bien|bien|super|excelente|hecho|de acuerdo|deacuerdo|👍|👌|✅)$/;
+const CONFIRMA_DEBIL = /^(?:si+|sip|sii|claro|claro que si|si claro|si senor|si senora|ok+|okey|okay|oki|listo|dale|de una|va|vale|perfecto|perfecta|correcto|exacto|eso es|eso|asi|asi es|si asi|si,? (?:asi|esta bien|todo bien|correcto|perfecto|listo|dale|de una)|todo bien|esta bien|bien|super|excelente|hecho|de acuerdo|deacuerdo|eso es todo|es todo|solo eso|👍|👌|✅)$/;
 // Negaciones o dudas: "no lo confirmes", "todavía no", "espera", "¿cómo confirmo?".
 const NIEGA = /\b(?:no|ni|aun no|todavia no|aun no|nunca)\s+(?:lo |la |me |te |se )?(?:confirm|envi|mand|hag|acept|proced|despach|pas|mont|met)/;
 const ESPERA = /\b(?:espera|esperame|esperen|esperate|un momento|momentico|momento|un segundo|mejor no|cancel|cambi|quitar|quita|quiten|agregar|agrega|agreguen|anade|adicion|reserva|reservar|reservacion)\b/;
@@ -285,4 +291,78 @@ export function esperarConfirmacion(texto) {
   if (n.split(' ').length > 12) return false;
   const pausa = '(?:espera|esperame|esperate|esperen|un momento|un momentico|momentico|un segundo|dame un momento|dame un segundo|ya vuelvo|ya te digo|luego te digo)';
   return NIEGA.test(n) || DESPUES.test(n) || new RegExp(`^${pausa}(?: (?:por favor|porfa|porfis|veci|ya vuelvo|ya te digo|un momento|un segundo))*$`).test(n);
+}
+
+// ---------------------------------------------------------------------------
+//  v3.16 · Pedido conversacional: elegir entre las opciones que acaba de ver y etiquetas de la IA
+// ---------------------------------------------------------------------------
+
+const AFIRMA = /^(?:(?:si|sii+|sip|claro|claro que si|dale|de una|ok|okey|okay|listo|perfecto|va|vale|bueno)\s*)*(?:(?:esa|ese|esta|este|la|lo|una|uno)\s*)?(?:(?:quiero|me la|me lo|me das|me regalas|regalame|dame|mandame|vendeme|la quiero|lo quiero|esa|ese|esa misma|ese mismo|una|uno|por favor|porfa|porfavor|xfa|plis|gracias|veci|amigo|amiga)\s*)*$/;
+
+/**
+ * El cliente elige una de las opciones que acaba de ver (tarjeta, carrusel o lista de la IA):
+ *   "Sencillo", "el especial"        → la única opción con esa palabra;
+ *   "la de 4", "para 4 personas"      → la única con ese número en el nombre;
+ *   "una de 55", "la de 55 mil"       → la única con ese precio ($55.000);
+ *   "sí por favor", "esa", "dámela"   → si solo hay una opción.
+ * opciones = [{ id, nombre, precio }]. Devuelve { id, nombre, precio, cantidad } o null.
+ */
+export function elegirOpcion(texto, opciones = []) {
+  const ops = (opciones ?? []).filter((o) => o?.id && o?.nombre);
+  if (!ops.length) return null;
+  const n = normalizar(texto).replace(/[¿?¡!.,;:()$]/g, ' ').replace(/(\d)\s+mil\b/g, '$1000').replace(/(\d)\.(\d{3})\b/g, '$1$2').replace(/\s+/g, ' ').trim();
+  if (!n) return null;
+  const listo = (o, consumidos = []) => ({ id: o.id, nombre: o.nombre, precio: o.precio ?? 0, cantidad: cantidadDe(n, new Set([...numerosNombre(o.nombre), ...consumidos])) });
+  const unica = (lista) => (lista.length === 1 ? lista[0] : null);
+
+  // 1. Número de la variante: "la de 4", "para 4", "de 4 personas", "x4".
+  const varNums = new Set([...n.matchAll(/\b(?:de|para|x|por)\s*(\d{1,2})\b(?!\s*mil)/g)].map((m) => m[1]));
+  for (const m of n.matchAll(/\b(\d{1,2})\s*(?:personas|persona|porciones|porcion|pax)\b/g)) varNums.add(m[1]);
+  for (const m of n.matchAll(/\b(dos|tres|cuatro|cinco|seis|ocho|doce)\s+(?=personas|porciones)/g)) varNums.add(String(NUM[m[1]] ?? { doce: 12, ocho: 8, seis: 6 }[m[1]]));
+  if (varNums.size) {
+    const o = unica(ops.filter((x) => [...numerosNombre(x.nombre)].some((v) => varNums.has(v))));
+    if (o) return listo(o);
+  }
+  // 2. Precio: "una de 55", "la de 55000", "la de 35 mil".
+  for (const m of n.matchAll(/\b(\d{2,6})\b/g)) {
+    const v = Number(m[1]);
+    const precio = v < 1000 ? v * 1000 : v;
+    const o = unica(ops.filter((x) => Number(x.precio) === precio));
+    if (o) return listo(o, [m[1]]);
+  }
+  // 3. Palabra que solo tiene una opción: "sencillo", "especial", "estacionario", "familiar".
+  const palabrasN = n.split(' ').filter((w) => w.length >= 4).map(raiz);
+  const nombres = ops.map((x) => normalizar(x.nombre).replace(/[^a-z0-9ñ\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 4).map(raiz));
+  const conPalabra = ops.filter((x, i) => nombres[i].some((w) => palabrasN.includes(w) && nombres.filter((ws) => ws.includes(w)).length === 1));
+  if (conPalabra.length === 1) return listo(conPalabra[0]);
+  // 4. "sí por favor", "esa", "me la regalas" con una sola opción.
+  if (ops.length === 1 && AFIRMA.test(n)) return listo(ops[0]);
+  return null;
+}
+
+// [[AGREGAR: 1 x Desgranado Sencillo]] — la IA marca así lo que el cliente pidió (el cliente no lo ve).
+const ETIQUETA = /\[\[\s*(?:agregar|agrega|pedido|anotar|anota)\s*:?\s*([^\]]*?)\s*\]\]/gi;
+
+/**
+ * Etiquetas de pedido en la respuesta de la IA → { limpio, pedidos: [{ cantidad, nombre }] }.
+ * "2 x Picada 4 Personas", "Picada 4 Personas x2", "Desgranado Sencillo ($25.000)"; varias con ";" o "|".
+ * `limpio` es el texto sin las etiquetas (ni otras marcas [[…]]), listo para WhatsApp.
+ */
+export function etiquetasPedido(texto) {
+  const pedidos = [];
+  const original = String(texto ?? '');
+  let limpio = original.replace(ETIQUETA, (_, contenido) => {
+    for (const parte of String(contenido).split(/\s*[;|]\s*/)) {
+      const p = parte.replace(/\(?\$\s*[\d.,]+\)?/g, ' ').replace(/\b\d{1,3}(?:[.,]\d{3})+\b/g, ' ').replace(/[*_]/g, '').replace(/\s+/g, ' ').trim();
+      if (!p) continue;
+      let m = p.match(/^(\d{1,2})\s*(?:x|×|\*|unidades? de|und\.? de)?\s+(.+)$/i);
+      if (m) { pedidos.push({ cantidad: Number(m[1]) || 1, nombre: m[2].trim() }); continue; }
+      m = p.match(/^(.+?)\s*(?:x|×)\s*(\d{1,2})$/i);
+      if (m) { pedidos.push({ cantidad: Number(m[2]) || 1, nombre: m[1].trim() }); continue; }
+      pedidos.push({ cantidad: 1, nombre: p });
+    }
+    return '';
+  });
+  limpio = limpio.replace(/\[\[[^\]]*\]\]/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { limpio, pedidos: pedidos.filter((x) => x.nombre && x.cantidad >= 1 && x.cantidad <= 30) };
 }

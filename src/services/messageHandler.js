@@ -18,12 +18,12 @@ import { product_names, CATALOGOS, areaPorId, grupoPorId, precios, nombrePorId }
 import config from '../config/env.js';
 import negocio from '../config/negocio.js';
 import { memoria, datosDe, recordar, olvidar, usarNombres, turnoDeMemoria } from './memoria.js';
-import { datosEnTexto, telefonoLocal, PAGOS, nombreLimpio } from './datosCliente.js';
+import { datosEnTexto, telefonoLocal, PAGOS, nombreLimpio, celularEnTexto } from './datosCliente.js';
 import { tamanoEnTexto } from './pizzasCombinadas.js';
 import { pideCarta, pideMenu, pideWeb, cartasPdfPedidas, temaDelMenu, temaPizza, temaParrilla } from './menuYCartas.js';
 import { esPreguntaDeServicio, respuestaServicio } from './horaColombia.js';
 import { fotoEnCatalogo, opcionesDe } from './fotosCatalogo.js';
-import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra, eleccionEnTexto, fraseEleccion, tieneConector, respuestaDuplicado, esConfirmacion, esperarConfirmacion } from './pedidoTexto.js';
+import { observacionesEnTexto, sinObservaciones, productosEnTexto, resolverPedazo, esCompra, eleccionEnTexto, fraseEleccion, tieneConector, respuestaDuplicado, esConfirmacion, esperarConfirmacion, elegirOpcion, etiquetasPedido } from './pedidoTexto.js';
 
 // v3.9: la memoria muestra los productos por su nombre ("[Bot mostró el producto: Pizza Hawaiana (8 porciones)]").
 usarNombres((id) => nombrePorId[id] ?? id);
@@ -122,6 +122,9 @@ class MessageHandler {
     try {
       const from = message.from;
       this.tocarSeguimiento(from);
+      // v3.16: el nombre del perfil de WhatsApp sirve para el pedido por chat (no se le vuelve a preguntar).
+      const perfil = nombreLimpio(senderInfo?.profile?.name);
+      if (perfil && datosDe(from).nombrePerfil !== perfil) recordar(from, { nombrePerfil: perfil });
       // Botones del pedido (confirmar, agregar, adicional…) y respuestas de Flows: a cualquier hora,
       // para no dejar a medias un pedido que empezó antes del cierre.
       const boton = message?.interactive?.button_reply?.id ?? message?.interactive?.list_reply?.id;
@@ -379,8 +382,8 @@ class MessageHandler {
   valoresFlowPedido(to) {
     const d = datosDe(to);
     const v = {};
-    if (d.nombre) v.name = d.nombre;
-    const tel = telefonoLocal(to);
+    if (d.nombre || d.nombrePerfil) v.name = d.nombre || d.nombrePerfil;
+    const tel = this.celularDe(to);
     if (/^3\d{9}$/.test(tel)) v.phone = tel;
     if (['restaurante', 'domicilio'].includes(d.entrega)) v.paradonde = d.entrega;
     if (PAGOS.includes(d.pago)) v.pago = d.pago;
@@ -1082,8 +1085,10 @@ class MessageHandler {
    */
   async handleAssistandFlow(to, message, { botones = true } = {}) {
     delete this.assistandState[to];
-    const response = (await geminiService(message, to)) ?? AI_UNAVAILABLE;
-    await whatsappService.sendMessage(to, response);
+    const { texto, items } = await this.respuestaIA(to, message);
+    if (texto || !items.length) await whatsappService.sendMessage(to, texto || AI_UNAVAILABLE);
+    // v3.16: la IA anotó productos ([[AGREGAR: …]]) → entran al pedido y el bot sigue con entrega y pago.
+    if (items.length) { await this.agregarAlPedido(to, items, message); return; }
     if (this.pedidoPendiente(to)) {
       await this.recordarPedido(to);
     } else if (botones) {
@@ -1099,9 +1104,11 @@ class MessageHandler {
     let response;
 
     switch (state?.step) {
-      case 'question':
-        response = (await geminiService(message, to)) ?? AI_UNAVAILABLE;
+      case 'question': {
+        const { texto } = await this.respuestaIA(to, message);
+        response = texto || AI_UNAVAILABLE;
         break;
+      }
       default:
         response = "Lo siento 😔 no entendí tu respuesta\nPor Favor, elige una de las opciones del menú.";
     }
@@ -1181,8 +1188,15 @@ class MessageHandler {
     // v3.9: pago, recoger/domicilio y dirección que el cliente escriba en cualquier momento.
     const anotados = datosEnTexto(t);
     if (Object.keys(anotados).length) recordar(from, anotados);
+    // v3.16: "12 mil por nequi y el resto en efectivo" → la cajera lo ve en la comanda (el pago queda en uno solo).
+    const nPago = normalizar(t);
+    if (anotados.pago && /\b(efectivo|cash|billete)\b/.test(nPago) && /\b(nequi|daviplata|transferencia|transfiero|transferir|qr|bre-?b|llave|bancolombia)\b/.test(nPago)) {
+      this.anotarObservaciones(from, [`Pago: ${t.replace(/\s+/g, ' ').replace(/[.!]+$/, '').trim()}`]);
+    }
     // v3.9: "¿y el valor?", "dame el QR", "pago por transferencia" con un pedido en curso → respuesta directa.
     if (await this.responderSobrePedido(from, t, anotados)) return;
+    // v3.16: eligió una de las opciones que acaba de ver ("Sencillo", "la de 4", "una de 55", "sí por favor").
+    if (await this.elegirDeOpciones(from, t)) return;
 
     // v3.8: "sí", "ok", "listo" en el resumen de la pizza combinada = agregarla (no es una cortesía).
     if (s.combo?.paso === 'resumen' && /^(si|sí|ok|okay|listo|dale|de una|perfecto|esta bien|asi esta bien)[\s!.]*$/.test(normalizar(t))) return this.comboConfirmar(from);
@@ -1247,10 +1261,12 @@ class MessageHandler {
       if (tarjetas.length) {
         if (!pideProducto) {
           // "¿la hawaiana tiene piña?": responde la IA y debajo quedan las tarjetas para pedir.
-          const respuesta = await geminiService(t, from);
+          const { texto: respuesta, items } = await this.respuestaIA(from, t);
           if (respuesta) await whatsappService.sendMessage(from, respuesta);
+          if (items.length) { await this.agregarAlPedido(from, items, t); return; } // v3.16
         }
         await enviarTarjetas(from, tarjetas, t);
+        this.guardarOpciones(from, t, tarjetas); // v3.16: "Sencillo", "la de 4", "sí por favor"
         return;
       }
       if (sinFoto?.length && pideProducto) {
@@ -1271,6 +1287,109 @@ class MessageHandler {
   // ===========================================================================
   //  v3.5 · Pedido: confirmar, agregar, cambiar, recordatorios y adicionales
   // ===========================================================================
+
+  // ===========================================================================
+  //  v3.16 · Pedido conversacional: lo que se pide hablando (con la IA o eligiendo opciones) llega a la cocina
+  // ===========================================================================
+
+  /**
+   * Respuesta de la IA sin las etiquetas [[AGREGAR: …]] y los productos que marcó, ya con su id y precio.
+   * @returns {Promise<{ texto: string|null, items: { id, nombre, cantidad, precio }[] }>}
+   */
+  async respuestaIA(to, t) {
+    const r = await geminiService(t, to);
+    if (!r) return { texto: null, items: [] };
+    const { limpio, pedidos } = etiquetasPedido(r);
+    if (!config.PEDIDO_IA || !pedidos.length) return { texto: limpio, items: [] };
+    const s = sesion(to);
+    const items = [];
+    for (const pedido of pedidos) {
+      let elegido = null;
+      const res = resolverPedazo(pedido.nombre);
+      if (res.estado === 'ok') elegido = res;
+      else {
+        // "Picada para 4 personas" o un nombre con otras palabras: se elige entre las opciones posibles.
+        const ids = res.estado === 'dudoso' ? res.opciones : (s.opciones?.ids ?? []);
+        elegido = elegirOpcion(pedido.nombre, this.opcionesConNombre(ids));
+      }
+      if (!elegido) { console.warn(`[pedido-ia] ${to}: no reconocí "${pedido.nombre}" en la carta`); continue; }
+      const ya = items.find((i) => i.id === elegido.id);
+      if (ya) ya.cantidad += pedido.cantidad;
+      else items.push({ id: elegido.id, nombre: elegido.nombre, cantidad: pedido.cantidad, precio: precios[elegido.nombre] ?? elegido.precio ?? 0 });
+    }
+    if (items.length) console.log(`[pedido-ia] ${to}: la IA anotó ${items.map((i) => `${i.cantidad} x ${i.nombre}`).join(', ')}`);
+    return { texto: limpio, items };
+  }
+
+  /** ids → [{ id, nombre, precio }] (para elegirOpcion). */
+  opcionesConNombre(ids = []) {
+    return [...new Set(ids)].map((id) => ({ id, nombre: nombrePorId[id], precio: precios[nombrePorId[id]] ?? 0 })).filter((o) => o.nombre);
+  }
+
+  /**
+   * Lo que el cliente acaba de ver (tarjeta, carrusel o "¿cuál quieres?"): si después escribe "Sencillo",
+   * "la de 4", "una de 55" o "sí por favor" (con una sola opción), es una de estas.
+   */
+  guardarOpciones(to, t, tarjetas = []) {
+    const s = sesion(to);
+    const r = resolverPedazo(t);
+    let ids = r.estado === 'dudoso' ? r.opciones : r.estado === 'ok' ? [r.id] : [];
+    if (!ids.length) {
+      // Tarjetas con variantes (un grupo de Meta): todas las variantes del grupo.
+      for (const tj of tarjetas) {
+        const g = grupoPorId[tj.id];
+        ids.push(...(g ? Object.keys(grupoPorId).filter((id) => grupoPorId[id] === g) : [tj.id]));
+      }
+    }
+    ids = [...new Set(ids)].filter((id) => nombrePorId[id]).slice(0, 12);
+    s.opciones = ids.length ? { ids, at: Date.now() } : null;
+  }
+
+  /** "Sencillo", "la de 4", "una de 55", "sí por favor" → la opción entra al pedido. Devuelve true si la tomó. */
+  async elegirDeOpciones(from, t) {
+    const s = sesion(from);
+    const o = s.opciones;
+    if (!o?.ids?.length || Date.now() - o.at > 30 * 60000) return false;
+    if (s.combo || s.pizza1 || s.bordePendiente || s.dupPendiente) return false;
+    const n = normalizar(t);
+    if (!n || n.split(' ').length > 14) return false;
+    if (/[¿?]/.test(t) && !esCompra(t)) return false;
+    const opciones = this.opcionesConNombre(o.ids);
+    // "sí por favor" solo vale si acaba de ver esa opción (10 min); lo demás, 30 min.
+    const elegido = elegirOpcion(t, opciones.length === 1 && Date.now() - o.at > 10 * 60000 ? [] : opciones);
+    if (!elegido) return false;
+    // Si nombra otro plato ("una de 4 quesos" → pizza) y no la familia de las opciones, no es una elección.
+    const familia = new Set(opciones.flatMap((x) => normalizar(x.nombre).split(/\s+/).filter((w) => w.length >= 4)).filter((w) => opciones.every((x) => normalizar(x.nombre).includes(w))));
+    const nombraFamilia = [...familia].some((w) => n.includes(w.replace(/(es|s)$/, '')));
+    if (!nombraFamilia && (hablaDePlatos(t) || this.esPedidoDePizza(n)) && productosEnTexto(t).items.some((i) => !o.ids.includes(i.id))) return false;
+    s.opciones = null;
+    s.ultimaTarjeta = null;
+    console.log(`[pedido] ${from}: eligió ${elegido.cantidad} x ${elegido.nombre} ("${t}")`);
+    await this.agregarAlPedido(from, [{ id: elegido.id, nombre: elegido.nombre, cantidad: elegido.cantidad, precio: precios[elegido.nombre] ?? elegido.precio ?? 0 }], t);
+    return true;
+  }
+
+  /**
+   * Productos que el cliente pidió escribiendo (o que la IA anotó) → al pedido, como si hubiera enviado el
+   * carrito: "¿es la misma o quieres otra?" si ya estaba, elecciones como observación, y luego entrega,
+   * observaciones, resumen y confirmación.
+   */
+  async agregarAlPedido(from, items, t = '') {
+    const s = sesion(from);
+    s.ultimaTarjeta = null;
+    s.opciones = null;
+    // v3.13: ¿ya está en el pedido? → "¿Es la misma o quieres otra más?" (antes se sumaba sin preguntar).
+    if (this.pedidoPendiente(from)) {
+      const repetidos = items.filter((i) => !bordeDeId(i.id) && (s.productos ?? []).some((p) => String(p.product_retailer_id) === String(i.id) && !p.nota && !p.combinada));
+      if (repetidos.length) { await this.preguntarDuplicado(from, t, items, repetidos); return; }
+    }
+    // v3.13: "una pechuga asada con patacón" → la elección va como observación para la cocina.
+    const elecciones = t ? this.eleccionesDe(t, items) : [];
+    if (elecciones.length) this.anotarObservaciones(from, elecciones);
+    const product_items = items.map((i) => ({ product_retailer_id: i.id, quantity: i.cantidad, item_price: i.precio, currency: 'COP' }));
+    if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
+    await this.recibirCarrito(from, { product_items });
+  }
 
   /** Pedido del carrito que todavía no tiene los datos del Flow. */
   pedidoPendiente(to) {
@@ -1496,6 +1615,11 @@ class MessageHandler {
       const nombre = this.nombreEnTexto(t);
       if (nombre) { recordar(from, { nombre }); await this.completarSinFlow(from); return { atendido: true }; }
     }
+    // v3.16: "¿A qué número de celular te podemos llamar?" (cliente con @usuario, sin número visible).
+    if (pendiente && p?.estado === 'datos' && p.pidiendo === 'celular') {
+      const cel = celularEnTexto(t);
+      if (cel) { recordar(from, { celular: cel }); await this.completarSinFlow(from); return { atendido: true }; }
+    }
     if (pendiente && (p?.paso === 'entrega' || (p?.estado === 'datos' && p.pidiendo === 'entrega'))) {
       const e = /^(a |para |por )?(domicilio|domi|que me lo traigan|traerlo|envio)( por favor| porfa)?$/.test(n) ? 'domicilio'
         : /^(para |a )?(recoger|recogerlo|recogerla|llevar|para llevar|restaurante|en el restaurante|alla|alli|en el local|comer alla|comer en el restaurante|paso yo|yo paso|lo recojo|la recojo|paso a recogerlo|paso a recogerla)( por favor| porfa)?$/.test(n) ? 'restaurante' : null;
@@ -1589,24 +1713,15 @@ class MessageHandler {
     // Solo con intención de compra ("quiero…", "me regalas…", "una picada…"); el nombre suelto
     // ("perro ranchero") sigue mostrando la tarjeta.
     if (!items.length || !compra) return false;
-    s.ultimaTarjeta = null;
     // v3.13: los bordes no se piden solos por aquí (van con su pizza: ver aplicarCarrito).
-    // v3.13: ¿ya está en el pedido? → "¿Es la misma o quieres otra más?" (antes se sumaba sin preguntar).
-    if (this.pedidoPendiente(from)) {
-      const repetidos = items.filter((i) => !bordeDeId(i.id) && (s.productos ?? []).some((p) => String(p.product_retailer_id) === String(i.id) && !p.nota && !p.combinada));
-      if (repetidos.length) { await this.preguntarDuplicado(from, t, items, repetidos); return true; }
-    }
-    // v3.13: "una pechuga asada con patacón" → la elección va como observación para la cocina.
-    const elecciones = this.eleccionesDe(t, items);
-    if (elecciones.length) this.anotarObservaciones(from, elecciones);
-    const product_items = items.map((i) => ({ product_retailer_id: i.id, quantity: i.cantidad, item_price: i.precio, currency: 'COP' }));
-    if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
-    await this.recibirCarrito(from, { product_items });
-    if (dudosos.length) {
+    // v3.16: lo mismo que hace la IA cuando anota un producto (agregarAlPedido).
+    await this.agregarAlPedido(from, items, t);
+    if (dudosos.length && !s.dupPendiente) {
       const { tarjetas } = await buscarPlatos(from, dudosos[0]);
       if (tarjetas.length) {
         if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
         await enviarTarjetas(from, tarjetas, dudosos[0], { cuerpo: `¿Cuál quieres de estas? 👇 Agrégala al carrito 🛒 y la sumo a tu pedido` });
+        this.guardarOpciones(from, dudosos[0], tarjetas); // v3.16: "la de 4", "sencillo"
       }
     }
     return true;
@@ -2099,8 +2214,8 @@ class MessageHandler {
     const parcial = s.pedido?.flowParcial ?? {}; // si alcanzó a llenar la 1ª pantalla del formulario
     const entrega = esDomicilio(parcial) ? 'domicilio' : (parcial.address || parcial.paradonde) ? 'restaurante' : d.entrega;
     const data = {
-      name: String(parcial.name || d.nombre || '').trim(),
-      phone: String(parcial.phone || telefonoLocal(to)).trim(),
+      name: String(parcial.name || d.nombre || d.nombrePerfil || '').trim(), // v3.16: o el del perfil de WhatsApp
+      phone: String(parcial.phone || this.celularDe(to)).trim(), // v3.16: nunca el BSUID de un @usuario
       address: ['domicilio', 'restaurante'].includes(entrega) ? entrega : '',
       paradonde: ['domicilio', 'restaurante'].includes(entrega) ? entrega : '',
       pago: PAGOS.includes(parcial.pago) ? parcial.pago : PAGOS.includes(d.pago) ? d.pago : '',
@@ -2111,10 +2226,24 @@ class MessageHandler {
     return this.conObservaciones(to, data);
   }
 
-  /** Lo que falta para enviar el pedido sin el formulario: 'entrega' | 'pago' | 'nombre'. */
+  /**
+   * Lo que falta para enviar el pedido sin el formulario: 'entrega' | 'pago' | 'nombre' | 'celular'.
+   * La dirección no se pide: la pide el domiciliario. v3.16: el nombre sale del perfil de WhatsApp y el
+   * celular de su número; solo se pregunta si no hay (perfil sin nombre o cliente con @usuario).
+   */
   faltanSinFlow(to) {
     const d = this.datosSinFlow(to);
-    return [!d.address && 'entrega', !d.pago && 'pago', !d.name && 'nombre'].filter(Boolean);
+    return [!d.address && 'entrega', !d.pago && 'pago', !d.name && 'nombre', !d.phone && 'celular'].filter(Boolean);
+  }
+
+  /** v3.16: celular del cliente: el que escribió en el chat o su número de WhatsApp ('' si escribe con @usuario / BSUID). */
+  celularDe(to) {
+    const d = datosDe(to);
+    if (d.celular) return d.celular;
+    const raw = String(to ?? '');
+    const tel = telefonoLocal(raw);
+    if (/[a-z.]/i.test(raw) || tel.length < 10 || tel.length > 15) return '';
+    return tel;
   }
 
   /** Pregunta un dato por el chat (botones de entrega o pago; el nombre se escribe). */
@@ -2123,6 +2252,7 @@ class MessageHandler {
     if (p) p.pidiendo = dato;
     if (dato === 'entrega') return whatsappService.sendInteractiveButtons(to, `${intro}¿Tu pedido es para *domicilio* o para *recoger* en el restaurante?`.slice(0, 1024), BOTONES_ENTREGA.slice(0, 2));
     if (dato === 'pago') return whatsappService.sendInteractiveButtons(to, `${intro}¿Cómo vas a pagar? 💳`.slice(0, 1024), BOTONES_PAGO);
+    if (dato === 'celular') return whatsappService.sendMessage(to, `${intro}¿A qué *número de celular* te podemos llamar para la entrega? 📱`);
     return whatsappService.sendMessage(to, `${intro}¿A nombre de quién va el pedido? ✍️`);
   }
 
@@ -2251,7 +2381,7 @@ class MessageHandler {
     p.porTexto = true;
     const faltan = this.faltanSinFlow(to);
     if (faltan.length) {
-      const NOMBRES = { entrega: 'si es a domicilio o para recoger', pago: 'cómo vas a pagar', nombre: 'tu nombre' };
+      const NOMBRES = { entrega: 'si es a domicilio o para recoger', pago: 'cómo vas a pagar', nombre: 'tu nombre', celular: 'tu número de celular' };
       const lista = faltan.map((f) => NOMBRES[f]);
       const texto = lista.length > 1 ? `${lista.slice(0, -1).join(', ')} y ${lista.at(-1)}` : lista[0];
       await this.pedirDatoSinFlow(to, faltan[0], { intro: `¡Perfecto! 👌 Para enviar tu pedido a la cocina solo me falta saber ${texto}.\n\n` });

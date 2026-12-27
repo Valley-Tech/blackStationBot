@@ -92,6 +92,8 @@ export default {
   PEDIDO_SIN_FLOW: !/^(0|false|no)$/i.test(process.env.PEDIDO_SIN_FLOW || 'true'),
   // v3.10: la IA recibe la fecha y hora de Colombia y si el restaurante está abierto o cerrado.
   HORA_EN_IA: !/^(0|false|no)$/i.test(process.env.HORA_EN_IA || 'true'),
+  // v3.16: la IA marca lo que el cliente pide ([[AGREGAR: …]]) y el bot lo anota en el pedido. PEDIDO_IA=false lo apaga.
+  PEDIDO_IA: !/^(0|false|no)$/i.test(process.env.PEDIDO_IA || 'true'),
   // v3.10: menú en la página web (solo se envía si el cliente lo pide: "el menú en la página web").
   MENU_WEB_URL: process.env.MENU_WEB_URL || 'https://blacksstation.github.io/menu.html',
   // v3.5 · seguimiento del pedido sin terminar y adicionales
