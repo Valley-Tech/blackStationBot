@@ -90,6 +90,8 @@ export default {
   // v3.12: si el cliente ignora el formulario del pedido, tras el último recordatorio el pedido se envía con
   // los datos del chat (nombre, celular, entrega, pago, observaciones). false = como antes.
   PEDIDO_SIN_FLOW: !/^(0|false|no)$/i.test(process.env.PEDIDO_SIN_FLOW || 'true'),
+  // v3.17: tarjetas/carrusel solo si el cliente pide verlos ("muéstrame…"); si no, las opciones en texto. false = como antes.
+  TARJETAS_SOLO_SI_PIDE: !/^(0|false|no)$/i.test(process.env.TARJETAS_SOLO_SI_PIDE || 'true'),
   // v3.10: la IA recibe la fecha y hora de Colombia y si el restaurante está abierto o cerrado.
   HORA_EN_IA: !/^(0|false|no)$/i.test(process.env.HORA_EN_IA || 'true'),
   // v3.16: la IA marca lo que el cliente pide ([[AGREGAR: …]]) y el bot lo anota en el pedido. PEDIDO_IA=false lo apaga.

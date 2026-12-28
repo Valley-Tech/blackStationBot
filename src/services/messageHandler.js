@@ -12,7 +12,7 @@ import { downloadImageFromMeta } from './httpRequest/sendToWhatsApp.js';
 import { uploadToPublicStorage } from './awsS3Service.js';
 import { sesion, tokenFlow, nuevoPedido, obtenerSesion } from './sesiones.js';
 import { separarSaludo, esCortesia, esCancelar, esPreguntaGeneral, turnoActual, dentroDeHorario, esPeticionDeProducto } from './conversacion.js';
-import { buscarPlatos, enviarTarjetas, hablaDePlatos, textoSinFoto } from './busquedaPlatos.js';
+import { buscarPlatos, enviarTarjetas, hablaDePlatos, textoSinFoto, pideVerFotos, quiereVerFotos, mostrarTarjetasPendientes, pideVerOpciones, soloPideVer, preguntarQueVer } from './busquedaPlatos.js';
 import { leerPedidoPizza, hablaDePizza, quiereCombinar, quiereUnSolo, saboresEnTexto, armarItem, validar, textoResumen, precioCombinada, maxSabores, repartoDe, ordenarPorPorciones, recomendaciones, tarjetaPizza, pizzaSencillaItem, bordeItem, precioBorde, BORDES, esPizza, PIZZA_POR_ID, SABORES, TAMANOS, REPARTOS, cop, bordeDeId, tamanoDePizza } from './pizzasCombinadas.js';
 import { product_names, CATALOGOS, areaPorId, grupoPorId, precios, nombrePorId } from '../data/catalogo.js';
 import config from '../config/env.js';
@@ -612,7 +612,7 @@ class MessageHandler {
     if (tema && hablaDePlatos(tema)) {
       const { tarjetas } = await buscarPlatos(from, tema);
       const conFoto = tarjetas.length > 0 && tarjetas.every((x) => fotoEnCatalogo(x.id));
-      if (conFoto && tarjetas.length <= 10) { await enviarTarjetas(from, tarjetas, tema); return true; }
+      if (conFoto && tarjetas.length <= 10) { await enviarTarjetas(from, tarjetas, tema, { forzar: true }); return true; } // pidió el menú: se muestra
     }
     const key = tema ? this.cartaPorTexto(tema) : null;
     if (key) { await this.handleMenuOption(from, `cat:${key}`); return true; }
@@ -1198,6 +1198,9 @@ class MessageHandler {
     if (await this.responderSobrePedido(from, t, anotados)) return;
     // v3.16: eligió una de las opciones que acaba de ver ("Sencillo", "la de 4", "una de 55", "sí por favor").
     if (await this.elegirDeOpciones(from, t)) return;
+    // v3.17: "muéstrame", "quiero verlas", "mándame las fotos" → las tarjetas de las opciones que vio en texto.
+    if (pideVerOpciones(t) && await mostrarTarjetasPendientes(from)) return;
+    if (soloPideVer(t)) return preguntarQueVer(from); // "muéstrame" solo → "¿Qué quieres ver?"
 
     // v3.8: "sí", "ok", "listo" en el resumen de la pizza combinada = agregarla (no es una cortesía).
     if (s.combo?.paso === 'resumen' && /^(si|sí|ok|okay|listo|dale|de una|perfecto|esta bien|asi esta bien)[\s!.]*$/.test(normalizar(t))) return this.comboConfirmar(from);
@@ -1258,16 +1261,19 @@ class MessageHandler {
       const exacto = tarjetas.length === 1 ? resolverPedazo(t) : null;
       s.ultimaTarjeta = exacto?.estado === 'ok' ? { id: exacto.id, at: Date.now() } : null;
       const carta = this.cartaPorTexto(lower);
-      if (tarjetas.length > 10 && carta && pideProducto) return this.handleMenuOption(from, `cat:${carta}`); // "quiero una pizza" → la carta completa
+      // v3.17: la carta completa (con fotos) solo si pide verla; si no, las opciones en texto.
+      if (tarjetas.length > 10 && carta && pideProducto && quiereVerFotos(from, t)) return this.handleMenuOption(from, `cat:${carta}`); // "muéstrame las pizzas" → la carta completa
       if (tarjetas.length) {
+        let respondio = false;
         if (!pideProducto) {
-          // "¿la hawaiana tiene piña?": responde la IA y debajo quedan las tarjetas para pedir.
+          // "¿la hawaiana tiene piña?": responde la IA (las tarjetas solo si pidió verlas).
           const { texto: respuesta, items } = await this.respuestaIA(from, t);
-          if (respuesta) await whatsappService.sendMessage(from, respuesta);
+          if (respuesta) { await whatsappService.sendMessage(from, respuesta); respondio = true; }
           if (items.length) { await this.agregarAlPedido(from, items, t); return; } // v3.16
         }
-        await enviarTarjetas(from, tarjetas, t);
-        this.guardarOpciones(from, t, tarjetas); // v3.16: "Sencillo", "la de 4", "sí por favor"
+        // v3.17: tarjetas/carrusel solo si pidió verlos ("muéstrame…"); si no, opciones en texto con precio.
+        const modo = await enviarTarjetas(from, tarjetas, t, { guardar: respondio });
+        if (modo === true) this.guardarOpciones(from, t, tarjetas); // v3.16: "Sencillo", "la de 4", "sí por favor"
         return;
       }
       if (sinFoto?.length && pideProducto) {
@@ -1343,7 +1349,7 @@ class MessageHandler {
       }
     }
     ids = [...new Set(ids)].filter((id) => nombrePorId[id]).slice(0, 12);
-    s.opciones = ids.length ? { ids, at: Date.now() } : null;
+    s.opciones = ids.length ? { ids, at: Date.now(), cantidad: s.opciones?.cantidad ?? null } : null;
   }
 
   /** "Sencillo", "la de 4", "una de 55", "sí por favor" → la opción entra al pedido. Devuelve true si la tomó. */
@@ -1355,6 +1361,7 @@ class MessageHandler {
     const n = normalizar(t);
     if (!n || n.split(' ').length > 14) return false;
     if (/[¿?]/.test(t) && !esCompra(t)) return false;
+    if (pideVerFotos(t)) return false; // v3.17: "muéstrame la especial" → quiere verla, no pedirla todavía
     const opciones = this.opcionesConNombre(o.ids);
     // "sí por favor" solo vale si acaba de ver esa opción (10 min); lo demás, 30 min.
     const elegido = elegirOpcion(t, opciones.length === 1 && Date.now() - o.at > 10 * 60000 ? [] : opciones);
@@ -1365,8 +1372,10 @@ class MessageHandler {
     if (!nombraFamilia && (hablaDePlatos(t) || this.esPedidoDePizza(n)) && productosEnTexto(t).items.some((i) => !o.ids.includes(i.id))) return false;
     s.opciones = null;
     s.ultimaTarjeta = null;
-    console.log(`[pedido] ${from}: eligió ${elegido.cantidad} x ${elegido.nombre} ("${t}")`);
-    await this.agregarAlPedido(from, [{ id: elegido.id, nombre: elegido.nombre, cantidad: elegido.cantidad, precio: precios[elegido.nombre] ?? elegido.precio ?? 0 }], t);
+    // v3.17: "Me regalas 3 salchipapas" → opciones en texto → "la especial" = 3 especiales.
+    const cantidad = elegido.cantidad > 1 ? elegido.cantidad : (o.cantidad || 1);
+    console.log(`[pedido] ${from}: eligió ${cantidad} x ${elegido.nombre} ("${t}")`);
+    await this.agregarAlPedido(from, [{ id: elegido.id, nombre: elegido.nombre, cantidad, precio: precios[elegido.nombre] ?? elegido.precio ?? 0 }], t);
     return true;
   }
 
@@ -1698,6 +1707,7 @@ class MessageHandler {
    */
   async pedidoPorTexto(from, t, { pregunta }) {
     const s = sesion(from);
+    if (pideVerFotos(t)) return false; // v3.17: "quiero ver la hamburguesa especial" → tarjeta, no al pedido
     const compra = esCompra(t);
     const preguntaReal = /[¿?]/.test(t) && !compra;
     if (preguntaReal || (pregunta && !compra)) return false;
@@ -1721,8 +1731,8 @@ class MessageHandler {
       const { tarjetas } = await buscarPlatos(from, dudosos[0]);
       if (tarjetas.length) {
         if (this.pedidoPendiente(from)) s.modoCarrito = 'agregar';
-        await enviarTarjetas(from, tarjetas, dudosos[0], { cuerpo: `¿Cuál quieres de estas? 👇 Agrégala al carrito 🛒 y la sumo a tu pedido` });
-        this.guardarOpciones(from, dudosos[0], tarjetas); // v3.16: "la de 4", "sencillo"
+        const modo = await enviarTarjetas(from, tarjetas, dudosos[0], { cuerpo: `¿Cuál quieres de estas? 👇 Agrégala al carrito 🛒 y la sumo a tu pedido` });
+        if (modo === true) this.guardarOpciones(from, dudosos[0], tarjetas); // v3.16: "la de 4", "sencillo"
       }
     }
     return true;
@@ -2601,8 +2611,10 @@ class MessageHandler {
         // Primera vez: solo la tarjeta del sabor (en el tamaño que dijo). Sin preguntas.
         s.vioPizzasAt = Date.now();
         const tarjeta = tarjetaPizza(sabor, tamano);
+        // v3.17: la tarjeta solo si pidió verla ("muéstrame la hawaiana"); si no, directo a "¿un solo sabor o combinada?".
+        if (tarjeta && !quiereVerFotos(from, t)) { await this.preguntarSencillaOCombinada(from); return true; }
         // (No se pasa el texto: "de 8" son porciones, no la cantidad que lee enviarTarjetas.)
-        if (tarjeta && await enviarTarjetas(from, [tarjeta], leido.cantidad > 1 ? `${leido.cantidad} pizzas` : '')) return true;
+        if (tarjeta && await enviarTarjetas(from, [tarjeta], leido.cantidad > 1 ? `${leido.cantidad} pizzas` : '', { forzar: true })) return true;
         return this.mostrarCartaPizzas(from, { tamano }), true;
       }
       // Ya vio las pizzas y ahora dice cuál quiere: ¿un solo sabor o combinada?

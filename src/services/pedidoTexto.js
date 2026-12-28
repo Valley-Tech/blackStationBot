@@ -337,6 +337,8 @@ export function elegirOpcion(texto, opciones = []) {
   if (conPalabra.length === 1) return listo(conPalabra[0]);
   // 4. "sí por favor", "esa", "me la regalas" con una sola opción.
   if (ops.length === 1 && AFIRMA.test(n)) return listo(ops[0]);
+  // "dos", "2", "dame 3", "sí, 2 por favor" con una sola opción → esa, con la cantidad.
+  if (ops.length === 1 && /^(?:(?:si|dale|ok|listo|claro|bueno)\s*)?(?:(?:dame|deme|regalame|mandame|quiero|ponme|anotame|me das|me regalas|me mandas)\s+)?(?:\d{1,2}|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)(?:\s+(?:por favor|porfa|porfavor|xfa|plis|gracias|de esas|de esos|de esa|de ese))*$/.test(n)) return listo(ops[0]);
   return null;
 }
 

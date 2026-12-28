@@ -22,6 +22,8 @@
  */
 import { product_names, precios, CATALOGOS, grupoPorId, tituloGrupo } from '../data/catalogo.js';
 import config from '../config/env.js';
+import { sesion } from './sesiones.js';
+import { verMemoria } from './memoria.js';
 import sendToWhatsApp from './httpRequest/sendToWhatsApp.js';
 import { searchProducts } from './crmAdapter.js';
 import { normalizar, cantidadPedida } from './conversacion.js';
@@ -230,7 +232,7 @@ function armar(ids, texto) {
       continue;
     }
     const e = INDICE.get(id);
-    lista.push({ id, nombre: e.tituloGrupo && t.clave.startsWith('g:') ? e.tituloGrupo : e.nombre, precio: e.precio, seccion: e.tituloSeccion, carta: e.carta, marca: e.marca, conVariantes: t.clave.startsWith('g:'), principal: t.principal });
+    lista.push({ id, nombre: e.tituloGrupo && t.clave.startsWith('g:') ? e.tituloGrupo : e.nombre, precio: e.precio, seccion: e.tituloSeccion, carta: e.carta, marca: e.marca, conVariantes: t.clave.startsWith('g:'), principal: t.principal, ids: t.principal ? t.ids : grupo });
   }
   return { tarjetas: lista.slice(0, MAX_LISTA), sinFoto };
 }
@@ -292,8 +294,24 @@ function textoCuerpo(tarjetas, texto) {
   return `${intro}\n\n${pasos}`;
 }
 
-export async function enviarTarjetas(to, tarjetas, texto = '', { cuerpo = null } = {}) {
-  if (!tarjetas.length) return false;
+/**
+ * v3.17: las tarjetas y el carrusel salen SOLO si el cliente pide VER los platos ("muéstrame las
+ * salchipapas", "quiero ver las hamburguesas", "mándame las fotos"). Si solo nombra o pide el plato
+ * ("me regalas 3 salchipapas", "quiero una hamburguesa"), las opciones van en TEXTO con su precio y el
+ * cliente elige escribiendo ("la especial", "la de 4", "sí"); si quiere verlas, escribe *muéstrame*.
+ *   · forzar: true → tarjetas siempre (el cliente pidió el menú o escribió "muéstrame").
+ *   · guardar: true → no envía nada si no pidió verlas (la IA ya respondió): solo recuerda las opciones.
+ * TARJETAS_SOLO_SI_PIDE=false vuelve al comportamiento anterior.
+ * Devuelve true si mandó tarjetas, 'texto' si mandó las opciones en texto, 'guardado' o false.
+ */
+export async function enviarTarjetas(to, tarjetas, texto = '', { cuerpo = null, forzar = false, guardar = false } = {}) {
+  if (!tarjetas?.length) return false;
+  if (!forzar && config.TARJETAS_SOLO_SI_PIDE && !quiereVerFotos(to, texto)) {
+    guardarPendientes(to, tarjetas, texto);
+    if (guardar) return 'guardado';
+    return (await enviarOpcionesTexto(to, tarjetas, { cuerpo, texto })) ? 'texto' : false;
+  }
+  if (sesion(to)) sesion(to).tarjetasPendientes = null;
   if (!config.CATALOG_ID) {
     console.error('[platos] CATALOG_ID vacío: no se pueden enviar tarjetas de productos.');
     return false;
@@ -356,4 +374,132 @@ export function csvParaCrm() {
     filas.push([e.id, e.nombre, e.precio ?? '', categoria]);
   }
   return filas.map((f) => f.map((v) => (/[;"\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v)).join(';')).join('\n');
+}
+
+// ---------------------------------------------------------------------------
+//  v3.17 · Tarjetas y carrusel solo cuando el cliente pide VER los platos
+// ---------------------------------------------------------------------------
+
+// Frases que piden ver los productos en fotos (texto normalizado: sin tildes ni signos).
+const VER_FOTOS = [
+  /\bmuestr[a-z]*\b/,                       // muéstrame, muestra la, muéstramelas, muestren
+  /\bmostr[a-z]*\b/,                        // me puedes mostrar, mostrarme
+  /\bensen[a-z]*\b/,                        // enséñame, enseñanos
+  /\b(?:quiero|quisiera|queria|queremos|necesito|necesitaria|me gustaria|nos gustaria|puedo|podria|podemos|pueda|deseo|dejame|dejeme|dejanos|para|vamos a|me dejas|me deja) ver(?:la|lo|las|los)?\b/,
+  /\bver(?:la|lo|las|los)\b/,                // "quiero verlas", "¿puedo verlos?"
+  /\bver (?:las |los |la |el |unas |unos |sus |tus |mas |otras |otros )?(?:opciones|fotos?|fotic[oa]s?|imagen(?:es)?|platos|productos|tarjetas|catalogo|variedad|que (?:hay|tienen|tienes|tiene))\b/,
+  /\b(?:manda|mandame|mandeme|mandanos|mandenme|mandar|envia|enviame|envieme|envianos|enviar|pasa|pasame|paseme|pasanos|comparte|compartime|compartirme|regalame|regaleme)\s+(?:las |los |unas |unos |tus |sus |el |la )?(?:opciones|fotos?|fotic[oa]s?|imagen(?:es)?|tarjetas|catalogo|carrusel)\b/,
+  /\b(?:fotos?|fotic[oa]s?|imagen(?:es)?|imajen(?:es)?|carrusel)\b/,
+  /\bcomo (?:se ve|se ven|luce|lucen)\b/,
+  /\ba ver (?:las|los|la|el|que hay|tus|sus|opciones)\b/,
+];
+const NO_VER = /\ba ver si\b|\bno (?:quiero|necesito|hace falta) ver\b|\bsin (?:fotos?|imagen(?:es)?)\b/;
+const normal = (t) => normalizar(t).replace(/[¿?¡!.,;:()]/g, ' ').replace(/\s+/g, ' ').trim();
+
+/** ¿El texto pide ver los productos en fotos / tarjetas? ("muéstrame", "quiero ver", "mándame las opciones"…) */
+export function pideVerFotos(texto) {
+  const n = normal(texto);
+  if (!n || NO_VER.test(n)) return false;
+  return VER_FOTOS.some((re) => re.test(n));
+}
+
+/**
+ * ¿Quiere ver las tarjetas? Lo dice este texto, su último mensaje, o el anterior si fue solo
+ * "muéstrame" / "quiero ver" (y enseguida escribió el plato: "Muéstrame" → "las salchipapas").
+ */
+export function quiereVerFotos(to, texto = '') {
+  if (pideVerFotos(texto)) return true;
+  const msgs = (verMemoria(to)?.mensajes ?? []).filter((m) => m.rol === 'user');
+  const ultimo = msgs[msgs.length - 1];
+  if (ultimo && Date.now() - ultimo.at < 2 * 60000 && pideVerFotos(ultimo.texto)) return true;
+  const previo = msgs[msgs.length - 2];
+  return Boolean(previo && Date.now() - previo.at < 2 * 60000 && pideVerFotos(previo.texto) && !hablaDePlatos(previo.texto));
+}
+
+/** Productos detrás de las tarjetas (las variantes de cada una), sin repetir: [{ id, nombre, precio }]. */
+export function opcionesDeTarjetas(tarjetas = []) {
+  const out = new Map();
+  for (const t of tarjetas) {
+    const e0 = INDICE.get(String(t.id));
+    let ids = t.ids?.length ? t.ids : [t.id];
+    if (!t.ids?.length && t.conVariantes && e0?.grupo) ids = [...INDICE.values()].filter((e) => e.grupo === e0.grupo).map((e) => e.id);
+    for (const id of ids) {
+      const e = INDICE.get(String(id));
+      const nombre = e?.nombre ?? (String(id) === String(t.id) ? t.nombre : null);
+      if (nombre && !out.has(String(id))) out.set(String(id), { id: String(id), nombre, precio: e?.precio ?? (String(id) === String(t.id) ? t.precio : null) ?? null });
+    }
+  }
+  return [...out.values()];
+}
+
+const pesos = (n) => `$${Number(n).toLocaleString('es-CO')}`;
+
+/** Palabras que distinguen la opción de las demás ("Desgranado Especial" → "especial"), para el ejemplo. */
+function ejemploDe(ops) {
+  const pal = (x) => x.nombre.toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
+  const todas = ops.map(pal);
+  const comunes = new Set(todas[0].filter((w) => todas.every((ws) => ws.includes(w))));
+  const o = ops[1] ?? ops[0];
+  const propias = pal(o).filter((w) => !comunes.has(w));
+  return (propias.length ? propias : pal(o)).slice(0, 3).join(' ');
+}
+
+/** Recuerda las tarjetas que no se mostraron, por si después escribe "muéstrame". */
+export function guardarPendientes(to, tarjetas, texto = '') {
+  const s = sesion(to);
+  if (!s) return;
+  s.tarjetasPendientes = { tarjetas, texto, at: Date.now() };
+  const ops = opcionesDeTarjetas(tarjetas);
+  if (ops.length) s.opciones = { ids: ops.map((o) => o.id), at: Date.now(), cantidad: cantidadPedida(texto) || null };
+}
+
+/**
+ * Las opciones en TEXTO, con precio:
+ *   "Claro 😊 Tenemos estas opciones:\n• *Salchipapa Sencilla* · $15.000\n• …\n\n¿Cuál quieres? …\n📸 Si quieres verlas en fotos, escríbeme *muéstrame*."
+ * El cliente elige escribiendo (messageHandler.elegirDeOpciones). Devuelve true si se envió.
+ */
+export async function enviarOpcionesTexto(to, tarjetas, { cuerpo = null, texto = '' } = {}) {
+  const ops = opcionesDeTarjetas(tarjetas);
+  if (!ops.length) return false;
+  guardarPendientes(to, tarjetas, texto);
+  const cantidad = sesion(to)?.opciones?.cantidad;
+  const MAX = 15;
+  const lineas = ops.slice(0, MAX).map((o) => `• *${o.nombre}*${o.precio ? ` · ${pesos(o.precio)}` : ''}`);
+  if (ops.length > MAX) lineas.push(`…y ${ops.length - MAX} más`);
+  // Con un texto propio (ej.: "¿Cuál quieres de estas? 👇 Agrégala al carrito…"): lo de antes de 👇.
+  let intro = cuerpo ? String(cuerpo).split('👇')[0].trim() : ops.length === 1 ? 'Claro 😊 Lo tenemos:' : 'Claro 😊 Tenemos estas opciones:';
+  if (cuerpo && !/[?:]$/.test(intro)) intro += ':';
+  const cant = cantidad > 1 ? ` (te anoto *${cantidad}*)` : '';
+  const ejemplo = ops.length > 1 ? ` (ej.: _${ejemploDe(ops)}_)` : '';
+  const pregunta = cuerpo ? (/\?$/.test(intro) ? `Escríbeme el nombre${ejemplo} 😊` : '')
+    : ops.length === 1 ? `¿Te lo anoto${cant}? Responde *sí* 😊`
+    : `¿Cuál quieres${cant}? Escríbeme el nombre${ejemplo} 😊`;
+  const fotos = `📸 Si quieres ver${ops.length === 1 ? 'lo' : 'las'} en fotos, escríbeme *muéstrame*.`;
+  const body = [intro, lineas.join('\n'), pregunta, fotos].filter(Boolean).join('\n\n').slice(0, 4096);
+  await sendToWhatsApp({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { body } });
+  return true;
+}
+
+/** "muéstrame", "quiero ver", "mándame las fotos" (corto y sin nombrar un plato): pide ver, pero ¿qué? */
+// "muéstrame el menú / la carta / la ubicación / el QR": eso lo atienden otras partes del bot.
+const OTRA_COSA = /\b(menu|menus|carta|cartas|catalogo|ubicacion|direccion|mapa|local|qr|codigo|cuenta|cuentas|nequi|daviplata|llave|comprobante|reserva|reservas|pedido|factura|horario|horarios|precio|precios|total)\b/;
+/** Pide ver opciones/fotos sin nombrar un plato ("muéstrame", "quiero verlas", "mándame las fotos"). */
+export const pideVerOpciones = (texto) => pideVerFotos(texto) && !hablaDePlatos(texto) && !OTRA_COSA.test(normal(texto));
+export const soloPideVer = (texto) => pideVerOpciones(texto) && normal(texto).split(' ').length <= 5;
+
+/** "¿Qué quieres ver?" cuando escribe solo "muéstrame" y no hay opciones pendientes. */
+export async function preguntarQueVer(to) {
+  await sendToWhatsApp({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { body: '¡Claro! 📸 ¿Qué quieres ver? Escríbeme el plato (ej.: _las hamburguesas_, _las salchipapas_) y te muestro las fotos 😊' } });
+  return true;
+}
+
+/** "muéstrame", "quiero verlas", "mándame las fotos" (sin nombrar otro plato) → las tarjetas que no se mostraron. */
+export async function mostrarTarjetasPendientes(to) {
+  const s = sesion(to);
+  const p = s?.tarjetasPendientes;
+  if (!p?.tarjetas?.length || Date.now() - p.at > 30 * 60000) return false;
+  const opciones = s.opciones;
+  const ok = await enviarTarjetas(to, p.tarjetas, p.texto, { forzar: true });
+  if (opciones) s.opciones = { ...opciones, at: Date.now() }; // sigue pudiendo elegir escribiendo
+  return Boolean(ok);
 }
