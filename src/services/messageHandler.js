@@ -1091,12 +1091,13 @@ class MessageHandler {
     if (items.length) { await this.agregarAlPedido(to, items, message); return; }
     if (this.pedidoPendiente(to)) {
       await this.recordarPedido(to);
-    } else if (botones) {
-      await whatsappService.sendInteractiveButtons(to, "¿Resolví tu pregunta?", [
-        { type: 'reply', reply: { id: 'option_4', title: "Si, Gracias 😊" } },
-        { type: 'reply', reply: { id: 'option_3', title: 'Hacer otra pregunta' } },
-      ]);
-    }
+    } 
+    // else if (botones) {
+    //   await whatsappService.sendInteractiveButtons(to, "¿Resolví tu pregunta?", [
+    //     { type: 'reply', reply: { id: 'option_4', title: "Si, Gracias 😊" } },
+    //     { type: 'reply', reply: { id: 'option_3', title: 'Hacer otra pregunta' } },
+    //   ]);
+    // }
   }
 
   async handleAssistand(to, message) {
@@ -1519,7 +1520,7 @@ class MessageHandler {
       const entrega = `${d.entrega === 'domicilio' ? `🛵 Para domicilio${d.direccion ? ` (${d.direccion})` : ''}` : '🏠 Para recoger en el restaurante'}${d.pago ? ` · pagas ${TEXTO_PAGO[d.pago] ?? d.pago}` : ''} 👌`;
       // v3.13: si acaba de agregar o cambiar algo, se le muestra cómo quedó el pedido (antes no lo veía).
       const lista = modo !== 'nuevo' ? `*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n` : '';
-      await whatsappService.sendInteractiveButtons(to, `${intro}${lista}${entrega}\n\n¿Tienes alguna *observación* para la cocina? ✍️\nEscríbela aquí (ej.: _sin salsa de maíz_, _poca lechuga_) o toca *Sin observaciones*.`.slice(0, 1024), BOTONES_OBS);
+      await whatsappService.sendInteractiveButtons(to, `${intro}${lista}${entrega}\n\n¿Tienes alguna *observación* para la cocina? ✍️\nEscríbela aquí (Ej. _sin salsa de piña_, _poca lechuga_, etc.)`.slice(0, 1024), BOTONES_OBS);
       return;
     }
     p.paso = 'confirmar';
