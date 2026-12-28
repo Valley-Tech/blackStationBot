@@ -470,7 +470,7 @@ export async function enviarOpcionesTexto(to, tarjetas, { cuerpo = null, texto =
   let intro = cuerpo ? String(cuerpo).split('👇')[0].trim() : ops.length === 1 ? 'Claro 😊 Lo tenemos:' : 'Claro 😊 Tenemos estas opciones:';
   if (cuerpo && !/[?:]$/.test(intro)) intro += ':';
   const cant = cantidad > 1 ? ` (te anoto *${cantidad}*)` : '';
-  const ejemplo = ops.length > 1 ? ` (ej.: _${ejemploDe(ops)}_)` : '';
+  const ejemplo = ops.length > 1 ? ` (Ej. _${ejemploDe(ops)}_)` : '';
   const pregunta = cuerpo ? (/\?$/.test(intro) ? `Escríbeme el nombre${ejemplo} 😊` : '')
     : ops.length === 1 ? `¿Te lo anoto${cant}? Responde *sí* 😊`
     : `¿Cuál quieres${cant}? Escríbeme el nombre${ejemplo} 😊`;
@@ -489,7 +489,7 @@ export const soloPideVer = (texto) => pideVerOpciones(texto) && normal(texto).sp
 
 /** "¿Qué quieres ver?" cuando escribe solo "muéstrame" y no hay opciones pendientes. */
 export async function preguntarQueVer(to) {
-  await sendToWhatsApp({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { body: '¡Claro! 📸 ¿Qué quieres ver? Escríbeme el plato (ej.: _las hamburguesas_, _las salchipapas_) y te muestro las fotos 😊' } });
+  await sendToWhatsApp({ messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { body: '¡Claro! 📸 ¿Qué quieres ver? Escríbeme el plato (Ej. _las hamburguesas_, _las salchipapas_) y te muestro las fotos 😊' } });
   return true;
 }
 

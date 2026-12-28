@@ -2158,7 +2158,7 @@ class MessageHandler {
     if (!b) return;
     const borde = b.tipo ? `*borde de ${b.tipo.toLowerCase()}*` : '*borde*';
     const tam = b.tamano ? ` de *${b.tamano} porciones*` : '';
-    const texto = `🍕 Los bordes no se venden solos: van con una pizza del mismo tamaño.\n¿De qué *sabor* quieres tu pizza${tam} con ${borde}?${b.tamano ? '' : ' ¿Y de cuántas porciones?'}\n\nElígela en la carta 👇 o escríbeme el sabor (ej.: _hawaiana_).`;
+    const texto = `🍕 Los bordes no se venden solos: van con una pizza del mismo tamaño.\n¿De qué *sabor* quieres tu pizza${tam} con ${borde}?${b.tamano ? '' : ' ¿Y de cuántas porciones?'}\n\nElígela en la carta 👇 o escríbeme el sabor (Ej. _hawaiana_).`;
     await whatsappService.sendInteractiveButtons(to, texto.slice(0, 1024), [
       { type: 'reply', reply: { id: 'bd_ver', title: `Ver pizzas${b.tamano ? ` de ${b.tamano}` : ''} 🍕`.slice(0, 20) } },
       { type: 'reply', reply: { id: 'bd_no', title: 'Sin borde ✖️' } },
@@ -2373,7 +2373,7 @@ class MessageHandler {
       const enviado = p?.estado === 'enviado' && Date.now() - (p.ultimoAt ?? p.enviadoAt ?? 0) < 3 * 3600 * 1000;
       await whatsappService.sendMessage(to, enviado
         ? `Tu pedido ya está en la cocina 👨‍🍳✅\n\n${s.pedidoStr}`
-        : 'Aún no tengo un pedido tuyo para confirmar 🤔. Escríbeme qué quieres pedir (ej.: _una salchipapa especial y una coca cola_) o envía tu carrito 🛒 😊');
+        : 'Aún no tengo un pedido tuyo para confirmar 🤔. Escríbeme qué quieres pedir (Ej. _una salchipapa especial y una coca cola_) o envía tu carrito 🛒 😊');
       return true;
     }
     // Lo que venga en el mismo mensaje: "confirmo, pago en efectivo", "confirmo, sin cebolla".
@@ -2432,7 +2432,7 @@ class MessageHandler {
     if (pendiente) s.modoCarrito = 'agregar'; // el próximo carrito se suma
     const texto = pendiente
       ? `¿Dime qué más quieres agregar? ✍️ Escríbemelo (Ej. _una gaseosa_, _una michelada_, etc.) y te muestro las opciones 😊`
-      : '¿Qué se te antoja? 😋 Escríbeme el plato o lo que buscas (ej.: _salchipapa_, _pizza de 8_, _una malteada_) y te muestro las opciones.';
+      : '¿Qué se te antoja? 😋 Escríbeme el plato o lo que buscas (Ej. _salchipapa_, _pizza de 8_, _una malteada_) y te muestro las opciones.';
     const botones = [{ type: 'reply', reply: { id: 'si', title: 'Bebidas y postres' } }];
     botones.push(pendiente
       ? { type: 'reply', reply: { id: 'ped_seguir', title: 'Seguir con mi pedido' } }
@@ -2862,9 +2862,9 @@ class MessageHandler {
     let pide;
     if (n) {
       const faltan = n - tengo;
-      pide = faltan === 1 ? `Me falta *1 sabor*${reparto ? ` (${reparto[tengo]} porciones)` : ''}. ¿Cuál quieres?` : `Escríbeme los *${faltan} sabores*${tengo ? ' que faltan' : ''} (ej.: "hawaiana y mexicana").`;
+      pide = faltan === 1 ? `Me falta *1 sabor*${reparto ? ` (${reparto[tengo]} porciones)` : ''}. ¿Cuál quieres?` : `Escríbeme los *${faltan} sabores*${tengo ? ' que faltan' : ''} (Ej. "hawaiana y mexicana").`;
     } else {
-      pide = tengo === 0 ? 'Escríbeme los *2 o 3 sabores* que quieres (ej.: "hawaiana y mexicana").' : 'Escríbeme *1 sabor más* (mitad y mitad) o *2 más* (3 sabores).';
+      pide = tengo === 0 ? 'Escríbeme los *2 o 3 sabores* que quieres (Ej. "hawaiana y mexicana").' : 'Escríbeme *1 sabor más* (mitad y mitad) o *2 más* (3 sabores).';
     }
     const cuerpo = `🍕 *Pizza de ${c.tamano} porciones combinada* (${formas})\n${ya ? `${ya}\n` : ''}${pide}\n\nTe recomiendo estos 👇`;
     const tarjetas = recomendaciones(c.tamano, c.sabores, 6);
