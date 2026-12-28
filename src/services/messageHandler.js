@@ -67,7 +67,7 @@ const BOTONES_CONFIRMAR = [
 const BOTONES_ENTREGA = [
   { type: 'reply', reply: { id: 'ent_dom', title: 'Domicilio 🛵' } },
   { type: 'reply', reply: { id: 'ent_rec', title: 'Recoger 🏠' } },
-  { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
+  // { type: 'reply', reply: { id: 'ped_mas', title: 'Agregar más ➕' } },
 ];
 // v3.14: solo "Sin observaciones" (el "Agregar más" distraía de lo importante: las indicaciones del pedido).
 const BOTONES_OBS = [
@@ -231,7 +231,7 @@ class MessageHandler {
    */
   isGreeting(message) {
     const t = normalizar(message);
-    return /^(hola|holi|hello|hi|hl|buenas|buen dia|buenos dias|buenas tardes|buenas noches|saludos|que mas|como estas|gracias|muchas gracias)\b/.test(t)
+    return /^(hola|holi|ola|hello|hi|hl|buenas|buen dia|buenos dias|buenas tardes|buenas noches|saludos|que mas|como estas|gracias|muchas gracias)\b/.test(t)
       || /\b(hola|buenas tardes|buenas noches|buenos dias)\b/.test(t) && t.split(/\s+/).length <= 4;
   }
 
@@ -2421,7 +2421,7 @@ class MessageHandler {
     const pendiente = this.pedidoPendiente(to);
     if (pendiente) s.modoCarrito = 'agregar'; // el próximo carrito se suma
     const texto = pendiente
-      ? `*Tu pedido* 🛒\n\n${s.pedidoStr}\n\n¿Qué más quieres agregar? ✍️ Escríbemelo (ej.: _una gaseosa_, _una malteada_) y te muestro las opciones, o envía el carrito 🛒: lo sumo a tu pedido.`
+      ? `¿Dime qué más quieres agregar? ✍️ Escríbemelo (Ej. _una gaseosa_, _una michelada_, etc.) y te muestro las opciones 😊`
       : '¿Qué se te antoja? 😋 Escríbeme el plato o lo que buscas (ej.: _salchipapa_, _pizza de 8_, _una malteada_) y te muestro las opciones.';
     const botones = [{ type: 'reply', reply: { id: 'si', title: 'Bebidas y postres' } }];
     botones.push(pendiente

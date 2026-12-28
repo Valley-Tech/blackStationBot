@@ -23,7 +23,7 @@ import config from '../config/env.js';
  */
 
 /** Texto cuando la IA no está disponible (apagada / sin conocimiento / CRM caído). */
-export const AI_UNAVAILABLE = 'Por ahora no puedo responder preguntas libres 🙈. Elige una opción del menú o escribe *Asesor* y una persona te atiende.';
+export const AI_UNAVAILABLE = 'Estoy teniendo problemas técnicos en este momento. Elige una opción del menú o escribe *Asesor* y una persona te atiende.';
 
 /**
  * @param {string} message  Texto del cliente.
