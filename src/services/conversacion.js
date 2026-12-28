@@ -71,7 +71,26 @@ export function separarSaludo(texto) {
 const CORTESIA = /^(muchas |mil )?(gracias|grax|gracia|ok+|oka+y|oki|okis|listo|perfecto|dale|vale|bueno|bien|genial|excelente|super|chevere|de una|entendido|claro|si senor|si señor|ya|👍|🙏|👌|😊|🙂)( (gracias|muchas gracias|bueno|listo|perfecto|ok))?[\s!.]*$/;
 export const esCortesia = (texto) => CORTESIA.test(normalizar(texto)) || /^[\p{Extended_Pictographic}\s]+$/u.test(String(texto ?? '').trim());
 
-export const esCancelar = (texto) => /^(cancelar|cancela|cancelo|anular|ya no( lo)? quiero|no quiero (el|mi) pedido|cancelar (el |mi )?pedido)[\s!.]*$/.test(normalizar(texto));
+/**
+ * v3.18 · El cliente cancela TODO el pedido: "cancela el pedido", "ya no quiero nada", "me arrepentí",
+ * "ya no gracias", "ya no voy a pedir", "olvídalo". (Antes "Ya no" iba a la IA, que decía "cancelé tu
+ * pedido" sin cancelarlo, y a los segundos llegaba el recordatorio.)
+ */
+const CORTESIA_FINAL = '(?:\\s+(?:gracias|muchas gracias|mil gracias|por favor|porfa|veci|vecino|vecina|amigo|amiga|senor|senora|disculpa|disculpe|que pena|lo siento))*';
+const CANCELA_PEDIDO = new RegExp(`^(?:no,?\\s+|uy,?\\s+|ay,?\\s+|ah,?\\s+|bueno,?\\s+|sabes que,?\\s+|disculpa,?\\s+|que pena,?\\s+)*(?:mejor\\s+)?(?:`
+  + 'ya no(?: lo| la| los| las)? (?:quiero|queremos|deseo|necesito)(?: nada| el pedido| mi pedido| pedir| ordenar| nada mas| eso| esto)?'
+  + '|ya no(?: voy a| vamos a| quiero| queremos) (?:pedir|querer|ordenar|comprar|seguir)(?: con el pedido| con mi pedido)?'
+  + '|ya no(?: gracias)?|no(?:,)? ya no'
+  + '|no quiero (?:el|mi|ese|este) pedido|no quiero nada|ya no quiero seguir|no quiero seguir(?: con el pedido)?'
+  + '|me arrepenti|nos arrepentimos|ya me arrepenti|me arrepenti mejor|me dio pereza'
+  + '|cancel(?:a|ar|o|en|e|alo|ala|amelo|enlo)?(?: el| mi| todo el| todo| este| ese| nuestro)? pedido|cancel(?:a|ar|en|alo)? todo|cancelar|cancela|cancelo|cancelen|cancelalo|cancelado'
+  + '|anula(?:r|lo)?(?: el| mi)? pedido|anular|anulalo'
+  + '|olvidalo|olvidate|olvida el pedido|olvidate del pedido|olvidemos el pedido'
+  + '|desisto|ya no me interesa|no me interesa(?: ya)?|mejor otro dia|lo dejamos para otro dia|dejemoslo para otro dia|otro dia sera'
+  + `)${CORTESIA_FINAL}[\\s!.]*$`);
+export const esCancelarPedido = (texto) => CANCELA_PEDIDO.test(normalizar(texto).replace(/[¡!¿?.,;]+/g, ' ').replace(/\s+/g, ' ').trim());
+
+export const esCancelar = (texto) => esCancelarPedido(texto) || /^(cancelar|cancela|cancelo|anular|ya no( lo)? quiero|no quiero (el|mi) pedido|cancelar (el |mi )?pedido)[\s!.]*$/.test(normalizar(texto));
 
 /**
  * Preguntas generales (tiempos, horario, pagos, domicilio, estado del pedido):

@@ -57,7 +57,9 @@ export const NOTA_PEDIDO = [
   '2) Pon etiquetas solo para lo que el cliente pide en su ÚLTIMO mensaje. No las repitas para lo que ya está en su pedido.',
   '3) Si todavía no sabes cuál variante o tamaño quiere, pregúntaselo y no pongas etiqueta.',
   '4) Después de anotar un producto no preguntes por domicilio, dirección, pago ni nombre: el sistema se los pide. Nunca pidas la dirección: la pide el domiciliario.',
-  '5) Nunca digas que el pedido quedó confirmado, enviado o en preparación: eso solo lo hace el sistema cuando el cliente confirma.]',
+  '5) Nunca digas que el pedido quedó confirmado, enviado o en preparación: eso solo lo hace el sistema cuando el cliente confirma.',
+  '6) Si el cliente pide QUITAR un producto de su pedido, escribe [[QUITAR: cantidad x nombre como aparece en su pedido]]. Si pide CANCELAR todo el pedido, escribe [[CANCELAR]]. Nunca digas que cancelaste, quitaste o cambiaste algo sin poner la etiqueta: el sistema es el que lo hace.',
+  '7) No armes pizzas combinadas tú ni digas que combinaste sabores: pídele al cliente que escriba los sabores y el tamaño (Ej. "hawaiana y mexicana de 8 porciones") y el sistema la arma.]',
 ].join('\n');
 
 const geminiService = async (message, to) => {

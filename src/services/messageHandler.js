@@ -11,7 +11,7 @@ import { esDomicilio, valorDomicilio, entregaTexto, variablesReserva, horaReserv
 import { downloadImageFromMeta } from './httpRequest/sendToWhatsApp.js';
 import { uploadToPublicStorage } from './awsS3Service.js';
 import { sesion, tokenFlow, nuevoPedido, obtenerSesion } from './sesiones.js';
-import { separarSaludo, esCortesia, esCancelar, esPreguntaGeneral, turnoActual, dentroDeHorario, esPeticionDeProducto } from './conversacion.js';
+import { separarSaludo, esCortesia, esCancelar, esCancelarPedido, esPreguntaGeneral, turnoActual, dentroDeHorario, esPeticionDeProducto } from './conversacion.js';
 import { buscarPlatos, enviarTarjetas, hablaDePlatos, textoSinFoto, pideVerFotos, quiereVerFotos, mostrarTarjetasPendientes, pideVerOpciones, soloPideVer, preguntarQueVer } from './busquedaPlatos.js';
 import { leerPedidoPizza, hablaDePizza, quiereCombinar, quiereUnSolo, saboresEnTexto, armarItem, validar, textoResumen, precioCombinada, maxSabores, repartoDe, ordenarPorPorciones, recomendaciones, tarjetaPizza, pizzaSencillaItem, bordeItem, precioBorde, BORDES, esPizza, PIZZA_POR_ID, SABORES, TAMANOS, REPARTOS, cop, bordeDeId, tamanoDePizza } from './pizzasCombinadas.js';
 import { product_names, CATALOGOS, areaPorId, grupoPorId, precios, nombrePorId } from '../data/catalogo.js';
@@ -134,7 +134,7 @@ class MessageHandler {
           await whatsappService.markAsRead(message.id);
           return;
         }
-        if (/^(ped_|cart_|ad_|pzc?_|ent_|obs_|pg_|sf_|dup_|bd_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
+        if (/^(ped_|cart_|ad_|pz[a-z]?[_:]|ent_|obs_|pg_|sf_|dup_|bd_)/.test(boton ?? '')) return this.handleMenuOption(from, boton);
       }
       if (isWithinBusinessHours() || message?.from === "573161763710") {
         if (message?.type === 'text') {
@@ -633,7 +633,7 @@ class MessageHandler {
   async handleMenuOption(to, option) {
     let response;
     // v3.7: botones y listas de pizzas combinadas (pz_*, pzc_*).
-    if (typeof option === 'string' && /^pzc?_/.test(option) && await this.botonPizza(to, option)) return;
+    if (typeof option === 'string' && /^pz[a-z]?[_:]/.test(option) && await this.botonPizza(to, option)) return; // v3.18: + pzj_ (juntar), pzm (varias)
     // v3.5: confirmar / agregar / cambiar el pedido y adicionales.
     switch (option) {
       case 'ped_ok': return this.confirmarPedido(to);
@@ -1085,7 +1085,10 @@ class MessageHandler {
    */
   async handleAssistandFlow(to, message, { botones = true } = {}) {
     delete this.assistandState[to];
-    const { texto, items } = await this.respuestaIA(to, message);
+    const { texto, items, quitar = [], cancelar = false } = await this.respuestaIA(to, message);
+    // v3.18: la IA marcó [[CANCELAR]] o [[QUITAR: …]] → lo hace el bot (antes la IA decía "cancelé" y no pasaba nada).
+    if (cancelar && this.pedidoPendiente(to)) return this.cancelarPedido(to);
+    if (quitar.length && this.pedidoPendiente(to) && await this.quitarPorTexto(to, `quitar ${quitar[0]}`, { forzar: true })) return;
     if (texto || !items.length) await whatsappService.sendMessage(to, texto || AI_UNAVAILABLE);
     // v3.16: la IA anotó productos ([[AGREGAR: …]]) → entran al pedido y el bot sigue con entrega y pago.
     if (items.length) { await this.agregarAlPedido(to, items, message); return; }
@@ -1196,6 +1199,8 @@ class MessageHandler {
     }
     // v3.9: "¿y el valor?", "dame el QR", "pago por transferencia" con un pedido en curso → respuesta directa.
     if (await this.responderSobrePedido(from, t, anotados)) return;
+    // v3.18: respuesta escrita a "¿Es una sola pizza combinada?" / "¿Alguna la quieres combinada?".
+    if ((s.comboJuntar || s.comboPregunta) && !s.combo && await this.atenderPreguntaPizzasTexto(from, t)) return;
     // v3.16: eligió una de las opciones que acaba de ver ("Sencillo", "la de 4", "una de 55", "sí por favor").
     if (await this.elegirDeOpciones(from, t)) return;
     // v3.17: "muéstrame", "quiero verlas", "mándame las fotos" → las tarjetas de las opciones que vio en texto.
@@ -1212,8 +1217,11 @@ class MessageHandler {
     // v3.8: una pizza a medio armar se olvida a los 20 min sin actividad.
     if (s.combo && Date.now() - (s.combo.at ?? 0) > 20 * 60000 && s.combo.origen !== 'carrito') s.combo = null;
     if (s.pizza1 && Date.now() - (s.pizza1.at ?? 0) > 20 * 60000) s.pizza1 = null;
-    if (esCancelar(t) && s.combo) return this.comboCancelar(from);
-    if (esCancelar(t) && s.pizza1) { s.pizza1 = null; await whatsappService.sendMessage(from, 'Listo 👌'); return; }
+    // v3.18: "ya no quiero nada", "me arrepentí", "cancela el pedido" cancelan TODO aunque esté armando una pizza;
+    // "cancelar" / "ya no" a secas, mientras arma una pizza, solo cancelan esa combinación.
+    const cancelaTodo = esCancelarPedido(t) && !/^(cancelar|cancela|ya no)$/.test(normalizar(t).replace(/[!.¡]+/g, '').trim());
+    if (esCancelar(t) && s.combo && !cancelaTodo) return this.comboCancelar(from);
+    if (esCancelar(t) && s.pizza1 && !cancelaTodo) { s.pizza1 = null; await whatsappService.sendMessage(from, 'Listo 👌'); return; }
     if (esCancelar(t) && this.pedidoPendiente(from)) return this.cancelarPedido(from);
 
     // JERARQUÍA 1 · Palabras clave: mandan siempre, aunque esté armando una pizza.
@@ -1306,8 +1314,10 @@ class MessageHandler {
   async respuestaIA(to, t) {
     const r = await geminiService(t, to);
     if (!r) return { texto: null, items: [] };
-    const { limpio, pedidos } = etiquetasPedido(r);
-    if (!config.PEDIDO_IA || !pedidos.length) return { texto: limpio, items: [] };
+    const { limpio, pedidos, quitar, cancelar } = etiquetasPedido(r);
+    if (!config.PEDIDO_IA) return { texto: limpio, items: [] };
+    if (cancelar || quitar.length) console.log(`[pedido-ia] ${to}: la IA pidió ${cancelar ? 'cancelar el pedido' : `quitar ${quitar.join(', ')}`}`);
+    if (!pedidos.length) return { texto: limpio, items: [], quitar, cancelar };
     const s = sesion(to);
     const items = [];
     for (const pedido of pedidos) {
@@ -1325,7 +1335,7 @@ class MessageHandler {
       else items.push({ id: elegido.id, nombre: elegido.nombre, cantidad: pedido.cantidad, precio: precios[elegido.nombre] ?? elegido.precio ?? 0 });
     }
     if (items.length) console.log(`[pedido-ia] ${to}: la IA anotó ${items.map((i) => `${i.cantidad} x ${i.nombre}`).join(', ')}`);
-    return { texto: limpio, items };
+    return { texto: limpio, items, quitar, cancelar };
   }
 
   /** ids → [{ id, nombre, precio }] (para elegirOpcion). */
@@ -1605,10 +1615,12 @@ class MessageHandler {
       if (r) { await this.resolverDuplicado(from, r); return { atendido: true }; }
       s.dupPendiente = null;
     }
+    // v3.18: "quita la napolitana", "cancelar este", "ya no quiero el perro" → se saca del pedido.
+    if (await this.quitarPorTexto(from, t)) return { atendido: true };
     // v3.14: "confirmo", "así está bien", "envíalo" → el pedido se envía con los datos que ya dio (o se le
     // piden por el chat los que falten). "sí", "ok", "listo" valen justo después del resumen. Mientras arma
     // una pizza (combinada, de un sabor o el borde) manda esa conversación: "confirmo" es para la pizza.
-    const armandoPizza = Boolean(s.combo || s.pizza1 || s.bordePendiente);
+    const armandoPizza = Boolean(s.combo || s.pizza1 || s.bordePendiente || s.comboPregunta || s.comboJuntar); // v3.18: + preguntas de pizzas del carrito
     if (!armandoPizza && esConfirmacion(t, { debil: pendiente && p?.estado === 'confirmar' && p?.paso === 'confirmar' })) {
       await this.confirmarPorTexto(from, t);
       return { atendido: true };
@@ -1847,7 +1859,7 @@ class MessageHandler {
     if (modo === 'agregar') {
       await this.ofrecerMas(to);
     } else {
-      await whatsappService.sendMessage(to, 'Arma tu carrito 🛒 como lo quieres y envíalo: reemplazo el anterior🔄️.');
+      await whatsappService.sendMessage(to, 'Claro 👌 Arma tu carrito 🛒 con el pedido como lo quieres y envíalo: reemplazo el anterior.\n\n💡 En el carrito puedes cambiar cantidades o quitar productos antes de enviarlo. También puedes escribirme cómo lo quieres.');
       if (!this.menuYaVisto(to)) await this.menuCartas(to);
     }
     this.programarRecordatorio(to);
@@ -1915,6 +1927,8 @@ class MessageHandler {
     s.carritoNuevo = null;
     olvidar(to, 'observaciones', 'obsListas', 'entrega', 'direccion'); // v3.11
     s.dupPendiente = null; s.bordePendiente = null; s.bordePropuesta = null; s.bordeParaPedido = null; // v3.13
+    s.combo = null; s.pizza1 = null; s.pizzaBorrador = null; s.comboLinea = null; s.comboCantidad = null; // v3.18
+    s.comboPregunta = null; s.comboJuntar = null; s.opciones = null; s.tarjetasPendientes = null; s.ultimaTarjeta = null;
     this.cancelarEnvioAuto(to); // v3.12
     clearTimeout(temporizadores.get(to));
     temporizadores.delete(to);
@@ -2668,6 +2682,10 @@ class MessageHandler {
     if (id === 'pz_cancel') return this.comboCancelar(to), true;
     if (id === 'pzc_si' || id === 'pzc_no') return this.comboRespuestaCarrito(to, id === 'pzc_si'), true;
     if (id === 'pz_todas' || id === 'pz_una') return this.comboCantidadCarrito(to, id === 'pz_todas'), true;
+    // v3.18: "¿Es una sola pizza combinada?" y "¿Alguna la quieres combinada?" (carrito con varias pizzas).
+    if (id === 'pzj_si' || id === 'pzj_no') return this.juntarRespuesta(to, id === 'pzj_si'), true;
+    if (id === 'pzm_no') return this.variasSinCombinar(to), true;
+    if (id.startsWith('pzm:')) return this.variasElegir(to, Number(id.slice(4))), true;
     return false;
   }
 
@@ -2866,10 +2884,8 @@ class MessageHandler {
     } else {
       pide = tengo === 0 ? 'Escríbeme los *2 o 3 sabores* que quieres (Ej. "hawaiana y mexicana").' : 'Escríbeme *1 sabor más* (mitad y mitad) o *2 más* (3 sabores).';
     }
-    const cuerpo = `🍕 *Pizza de ${c.tamano} porciones combinada* (${formas})\n${ya ? `${ya}\n` : ''}${pide}\n\nTe recomiendo estos 👇`;
-    const tarjetas = recomendaciones(c.tamano, c.sabores, 6);
-    if (tarjetas.length >= 2 && await enviarTarjetas(to, tarjetas, '', { cuerpo })) { sesion(to).vioPizzasAt = Date.now(); return; }
-    await whatsappService.sendMessage(to, cuerpo.replace(/\n\nTe recomiendo estos 👇$/, ''));
+    // v3.18: solo el mensaje corto ("Me falta 1 sabor (2 porciones). ¿Cuál quieres?"), sin la lista de recomendaciones.
+    await whatsappService.sendMessage(to, `🍕 *Pizza de ${c.tamano} porciones combinada* (${formas})\n${ya ? `${ya}\n` : ''}${pide}`);
   }
 
   async comboPreguntarAmbiguo(to) {
@@ -2910,7 +2926,7 @@ class MessageHandler {
       const tamano = leido.tamano ?? c.tamano;
       const borde = leido.borde.pide ? leido.borde : c.borde;
       s.combo = null;
-      if (c.origen === 'carrito') { await this.comboSeguirCarrito(to); return true; }
+      if (c.origen === 'carrito') { if (Number.isInteger(c.linea) && s.productos?.[c.linea]) s.productos[c.linea].comboPreguntado = true; await this.comboSeguirCarrito(to); return true; }
       if (sabor) { await this.iniciarPizza1(to, { sabor, tamano, borde, cantidad: c.cantidad }); return true; }
       s.pizzaBorrador = { sabor: null, tamano, borde, cantidad: c.cantidad, unSolo: true, at: Date.now() };
       this.notarPizza(to, { tamano, decision: 'uno' });
@@ -2994,6 +3010,7 @@ class MessageHandler {
     const c = s.combo;
     s.combo = null;
     if (c?.origen === 'carrito') {
+      if (Number.isInteger(c.linea) && s.productos?.[c.linea]) s.productos[c.linea].comboPreguntado = true; // v3.18: no se vuelve a preguntar
       if (!silencio) await whatsappService.sendMessage(to, 'Listo, la dejo de un solo sabor 👌');
       return this.comboSeguirCarrito(to);
     }
@@ -3053,19 +3070,310 @@ class MessageHandler {
     return (s.productos ?? []).map((p, i) => (esPizza(p.product_retailer_id) && !p.combinada && !p.comboPreguntado ? i : -1)).filter((i) => i >= 0);
   }
 
-  /** Antes de "¿Está todo bien?": si hay pizzas sin preguntar, pregunta por la primera. Devuelve true si preguntó. */
+  /**
+   * Antes de "¿Está todo bien?": pregunta por las pizzas del carrito. Devuelve true si preguntó.
+   * v3.18 (antes se preguntaba UNA por UNA "¿La quieres así o combinada?", tedioso con 4 pizzas):
+   *   1. Dos o tres pizzas de un sabor con las MISMAS porciones (4 y 4, 6 y 6, 4·4·4) pueden ser UNA pizza
+   *      combinada (8, 12): "¿Es una sola pizza de 8 porciones (4 Vegetariana · 4 Napolitana)?".
+   *   2. Una sola pizza: "¿La quieres así o combinada?" (como antes).
+   *   3. Varias: una sola pregunta, "¿Alguna la quieres combinada?", con botones de las pizzas (máx. 3; con
+   *      2 pizzas, el 3.º es "Así están bien"). También entiende la respuesta escrita.
+   */
   async comboPreguntarCarrito(to) {
     const s = sesion(to);
     const pendientes = this.pizzasSinPreguntar(to);
-    if (!pendientes.length) return false;
-    const i = pendientes[0];
-    const p = s.productos[i];
-    const { sabor, tamano } = PIZZA_POR_ID.get(String(p.product_retailer_id));
-    s.comboLinea = i;
-    await whatsappService.sendInteractiveButtons(to, `Tu pedido tiene *Pizza ${sabor} (${tamano} porciones)*${p.quantity > 1 ? ` x${p.quantity}` : ''} 🍕\n¿La quieres así o *combinada* con otro sabor?`, [
-      { type: 'reply', reply: { id: 'pzc_no', title: 'Así está bien ✅' } },
-      { type: 'reply', reply: { id: 'pzc_si', title: 'Combinar sabores 🍕' } },
+    if (!pendientes.length) { s.comboPregunta = null; s.comboJuntar = null; return false; }
+    const junta = this.pizzasParaJuntar(to, pendientes);
+    if (junta) { await this.preguntarJuntar(to, junta); return true; }
+    s.comboJuntar = null;
+    if (pendientes.length === 1) {
+      const i = pendientes[0];
+      const p = s.productos[i];
+      const { sabor, tamano } = PIZZA_POR_ID.get(String(p.product_retailer_id));
+      s.comboLinea = i;
+      s.comboPregunta = { modo: 'una', lineas: [i], at: Date.now() };
+      await whatsappService.sendInteractiveButtons(to, `Tu pedido tiene *Pizza ${sabor} (${tamano} porciones)*${p.quantity > 1 ? ` x${p.quantity}` : ''} 🍕\n¿La quieres así o *combinada* con otro sabor?`, [
+        { type: 'reply', reply: { id: 'pzc_no', title: 'Así está bien ✅' } },
+        { type: 'reply', reply: { id: 'pzc_si', title: 'Combinar sabores 🍕' } },
+      ]);
+      return true;
+    }
+    const otra = Boolean(s.comboPregunta?.ronda);
+    s.comboPregunta = { modo: 'varias', lineas: pendientes, at: Date.now(), ronda: true };
+    s.comboLinea = null;
+    const lista = pendientes.map((i) => `• ${this.nombreLinea(s.productos[i])}`).join('\n');
+    const botones = pendientes.slice(0, pendientes.length <= 2 ? 2 : 3).map((i) => ({ type: 'reply', reply: { id: `pzm:${i}`, title: this.tituloBotonPizza(s.productos[i]) } }));
+    if (pendientes.length <= 2) botones.push({ type: 'reply', reply: { id: 'pzm_no', title: 'Así están bien ✅' } });
+    const ejemplo = PIZZA_POR_ID.get(String(s.productos[pendientes[Math.min(1, pendientes.length - 1)]].product_retailer_id))?.sabor?.toLowerCase() ?? 'hawaiana';
+    const conOtra = ['napolitana', 'hawaiana', 'mexicana'].find((x) => x !== ejemplo);
+    const cuerpo = `${otra ? 'Estas pizzas siguen de un solo sabor' : 'Tu pedido tiene estas pizzas'} 🍕\n\n${lista}\n\n¿${otra ? 'Alguna otra' : 'Alguna'} la quieres *combinada* con otro sabor? Toca cuál 👇 o escríbemelo (Ej. _la ${ejemplo} combinada con ${conOtra}_).`
+      + (pendientes.length > 2 ? `\n\nSi todas están bien así, escríbeme *ninguna*${pendientes.length > 3 ? '. Para otra que no está en los botones, escríbeme su nombre' : ''}.` : '');
+    await whatsappService.sendInteractiveButtons(to, cuerpo.slice(0, 1024), botones);
+    return true;
+  }
+
+  /** "Pizza Hawaiana (8 porciones)" (o el nombre de la línea si ya es combinada). */
+  nombreLinea(p) {
+    const info = PIZZA_POR_ID.get(String(p?.product_retailer_id));
+    if (info && !p.combinada) return `Pizza ${info.sabor} (${info.tamano} porciones)${p.quantity > 1 ? ` x${p.quantity}` : ''}`;
+    return `${p?.nombre || nombrePorId[p?.product_retailer_id] || 'Producto'}${p?.quantity > 1 ? ` x${p.quantity}` : ''}`;
+  }
+
+  /** Título de botón (máx. 20): "Hawaiana (8)", "Queso y Bocadi… (6)". */
+  tituloBotonPizza(p) {
+    const { sabor, tamano } = PIZZA_POR_ID.get(String(p.product_retailer_id)) ?? { sabor: 'Pizza', tamano: '' };
+    const cola = ` (${tamano})`;
+    const max = 20 - cola.length;
+    return `${sabor.length > max ? `${sabor.slice(0, max - 1).trim()}…` : sabor}${cola}`;
+  }
+
+  /**
+   * v3.18: pizzas de un sabor, de las mismas porciones, que juntas forman UNA pizza combinada:
+   * 2 de 4 → 8 (4·4), 2 de 6 → 12 (6·6), 3 de 4 → 12 (4·4·4). Solo líneas x1 de sabores distintos.
+   * Devuelve { lineas, tamano, sabores } o null.
+   */
+  pizzasParaJuntar(to, pendientes) {
+    const s = sesion(to);
+    const porTamano = new Map();
+    for (const i of pendientes) {
+      const p = s.productos[i];
+      const info = PIZZA_POR_ID.get(String(p.product_retailer_id));
+      if (!info || p.juntarPreguntado || (Number(p.quantity) || 1) !== 1) continue;
+      // Con un borde de ese tamaño en el pedido, no se juntan (el borde va con su pizza).
+      if ((s.productos ?? []).some((x) => bordeDeId(x.product_retailer_id)?.tamano === info.tamano)) continue;
+      const g = porTamano.get(info.tamano) ?? [];
+      if (!g.some((x) => x.sabor === info.sabor)) g.push({ i, sabor: info.sabor });
+      porTamano.set(info.tamano, g);
+    }
+    for (const [n, g] of porTamano) {
+      for (const k of [Math.min(g.length, 3), 2]) {
+        if (g.length < k || k < 2) continue;
+        const total = n * k;
+        if (TAMANOS.includes(total) && (REPARTOS[total]?.[k] ?? []).length === k && REPARTOS[total][k].every((x) => x === n)) {
+          const elegidas = g.slice(0, k);
+          return { lineas: elegidas.map((x) => x.i), tamano: total, sabores: elegidas.map((x) => x.sabor), porcion: n };
+        }
+      }
+    }
+    return null;
+  }
+
+  async preguntarJuntar(to, j) {
+    const s = sesion(to);
+    const item = armarItem({ tamano: j.tamano, sabores: j.sabores });
+    if (!item) { for (const i of j.lineas) if (s.productos[i]) s.productos[i].juntarPreguntado = true; return this.comboPreguntarCarrito(to); }
+    s.comboJuntar = { ...j, at: Date.now() };
+    s.comboPregunta = null;
+    const nombres = j.lineas.map((i) => `*${this.nombreLinea(s.productos[i])}*`);
+    const lista = nombres.length > 2 ? `${nombres.slice(0, -1).join(', ')} y ${nombres.at(-1)}` : nombres.join(' y ');
+    await whatsappService.sendInteractiveButtons(to, `Agregaste ${lista} 🍕\n\n¿Es *una sola pizza de ${j.tamano} porciones* combinada (${j.sabores.map((sab) => `${j.porcion} ${sab}`).join(' · ')}) por *${cop(item.item_price)}*?`.slice(0, 1024), [
+      { type: 'reply', reply: { id: 'pzj_si', title: 'Sí, es una sola 🍕' } },
+      { type: 'reply', reply: { id: 'pzj_no', title: 'No, son aparte' } },
     ]);
+  }
+
+  /** "Sí, es una sola": las líneas se reemplazan por la pizza combinada. "No": quedan aparte. */
+  async juntarRespuesta(to, si) {
+    const s = sesion(to);
+    const j = s.comboJuntar;
+    s.comboJuntar = null;
+    if (!j || !this.pedidoPendiente(to)) return this.comboSeguirCarrito(to);
+    const vigentes = j.lineas.every((i, k) => PIZZA_POR_ID.get(String(s.productos?.[i]?.product_retailer_id))?.sabor === j.sabores[k]);
+    if (!vigentes) return this.comboSeguirCarrito(to);
+    if (!si) {
+      for (const i of j.lineas) s.productos[i].juntarPreguntado = true;
+      return this.comboSeguirCarrito(to);
+    }
+    const item = armarItem({ tamano: j.tamano, sabores: j.sabores });
+    if (!item) return this.comboSeguirCarrito(to);
+    const quitar = new Set(j.lineas);
+    const lista = [];
+    s.productos.forEach((p, i) => {
+      if (i === j.lineas[0]) lista.push({ ...item, comboPreguntado: true });
+      if (!quitar.has(i)) lista.push(p);
+    });
+    const { pedidoStr, monto } = this.resumenCarrito(lista);
+    nuevoPedido(to, { productos: lista, pedidoStr, monto });
+    s.pedido = { ...(s.pedido ?? {}), estado: 'confirmar' };
+    this.notarPizza(to, { sabor: j.sabores[0], tamano: j.tamano, decision: 'combinar', agregada: true });
+    await whatsappService.sendMessage(to, `✅ Listo: *${item.nombre}*`);
+    s.comboModo = 'mostrar'; // muestra cómo quedó el pedido, sin otro "Listo"
+    return this.comboSeguirCarrito(to);
+  }
+
+  /** "Así están bien" / "ninguna": las pizzas pendientes quedan de un solo sabor. */
+  async variasSinCombinar(to) {
+    const s = sesion(to);
+    const lineas = s.comboPregunta?.lineas ?? this.pizzasSinPreguntar(to);
+    const d = datosDe(to);
+    const ok = new Set(d.pizzasOk ?? []);
+    for (const i of lineas) {
+      const p = s.productos?.[i];
+      if (!p || !esPizza(p.product_retailer_id)) continue;
+      p.comboPreguntado = true;
+      ok.add(String(p.product_retailer_id));
+    }
+    recordar(to, { pizzasOk: [...ok] });
+    s.comboPregunta = null;
+    return this.comboSeguirCarrito(to);
+  }
+
+  /** Tocó una pizza en "¿Alguna la quieres combinada?" → se combina esa (con los sabores que ya dijo, si los dijo). */
+  async variasElegir(to, i, { sabores = [], tamano = null, porciones = {} } = {}) {
+    const s = sesion(to);
+    const p = s.productos?.[i];
+    if (!p || !esPizza(p.product_retailer_id)) return this.comboSeguirCarrito(to);
+    s.comboPregunta = { ...(s.comboPregunta ?? {}), modo: 'una', lineas: [i] };
+    s.comboLinea = i;
+    if (!sabores.length && !tamano) return this.comboRespuestaCarrito(to, true);
+    const info = PIZZA_POR_ID.get(String(p.product_retailer_id));
+    if ((Number(p.quantity) || 1) > 1) { s.comboExtra = { sabores, tamano, porciones }; return this.comboRespuestaCarrito(to, true); }
+    s.comboPregunta = { ronda: true, modo: null, lineas: [] };
+    return this.iniciarCombo(to, { tamano: TAMANOS.includes(tamano) ? tamano : info.tamano, sabores: [info.sabor, ...sabores.filter((x) => x !== info.sabor)], porciones, cantidad: 1, origen: 'carrito', linea: i });
+  }
+
+  /**
+   * v3.18 · Respuesta ESCRITA a las preguntas de pizzas del carrito:
+   *   "¿Es una sola pizza combinada?" → "sí, es una sola" / "no, son aparte";
+   *   "¿La quieres así o combinada?" / "¿Alguna la quieres combinada?" →
+   *     "así está bien", "ninguna", "todas así" → quedan de un sabor;
+   *     "la queso y bocadillo combinada con napolitana (3 y 3)" → esa, combinada con napolitana;
+   *     "la de 6", "la segunda", "la hawaiana" → esa (y se le piden los sabores);
+   *     "con napolitana", "combinar" (una sola pizza) → esa.
+   * Devuelve true si entendió.
+   */
+  async atenderPreguntaPizzasTexto(to, t) {
+    const s = sesion(to);
+    const n = normalizar(t).replace(/[¿?¡!.,;:()]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!n) return false;
+    const SI = /^(si+|sip|claro|correcto|exacto|eso|asi es|si,? (es )?(una sola|la misma|una|combinada|esa)|es una sola|una sola|una|la misma|es la misma|si es la misma|combinada|si combinada|juntalas|juntas|si señor|si senor|ok|dale|de una|listo|perfecto)( por favor| porfa| gracias)?$/;
+    const NO = /^(no+|nop|no,? (son )?(aparte|separadas|dos|diferentes|distintas|independientes|asi)|son aparte|aparte|separadas|por separado|son dos|son 2|dos pizzas|son diferentes|cada una aparte|asi|asi estan bien|asi esta bien|estan bien asi|esta bien asi|asi no mas|todas asi|asi todas|dejalas asi|dejala asi)( por favor| porfa| gracias)?$/;
+    if (s.comboJuntar) {
+      if (SI.test(n)) { await this.juntarRespuesta(to, true); return true; }
+      if (NO.test(n)) { await this.juntarRespuesta(to, false); return true; }
+      return false;
+    }
+    const q = s.comboPregunta;
+    if (!q) return false;
+    const lineas = (q.lineas ?? []).filter((i) => esPizza(s.productos?.[i]?.product_retailer_id));
+    if (!lineas.length) { s.comboPregunta = null; return false; }
+    const NINGUNA = /^(no+|nop|ninguna|ninguno|ninguna gracias|no ninguna|ninguna de las|ninguna combinada|asi|asi esta bien|asi estan bien|estan bien asi|esta bien asi|asi no mas|todas asi|asi todas|todas estan bien|todo bien|todo bien asi|normal|normales|de un solo sabor|un solo sabor|dejalas asi|dejala asi|no gracias|no,? asi|no,? asi esta bien|no,? asi estan bien|no,? ninguna|sin combinar|no combinar)( por favor| porfa| gracias)?$/;
+    if (NINGUNA.test(n)) {
+      if (q.modo === 'una') await this.comboRespuestaCarrito(to, false);
+      else await this.variasSinCombinar(to);
+      return true;
+    }
+    const leido = leerPedidoPizza(t, {});
+    const info = (i) => PIZZA_POR_ID.get(String(s.productos[i].product_retailer_id));
+    // ¿Cuál de las pizzas del pedido? Por sabor, por tamaño ("la de 6") o por orden ("la segunda").
+    let destino = null;
+    if (q.modo === 'una') destino = lineas[0];
+    else {
+      const porSabor = leido.sabores.map((sab) => lineas.find((i) => info(i).sabor === sab)).filter((i) => i !== undefined);
+      if (porSabor.length) destino = porSabor[0];
+      if (destino === null) {
+        const m = n.match(/\b(?:la|el)?\s*de\s+(\d{1,2})\b/);
+        const porTam = m ? lineas.filter((i) => info(i).tamano === Number(m[1])) : [];
+        if (porTam.length === 1) destino = porTam[0];
+      }
+      if (destino === null) {
+        const ORD = { primera: 0, primero: 0, segunda: 1, segundo: 1, tercera: 2, tercero: 2, cuarta: 3, cuarto: 3, quinta: 4, ultima: lineas.length - 1, ultimo: lineas.length - 1 };
+        const o = n.match(/\b(primera|primero|segunda|segundo|tercera|tercero|cuarta|cuarto|quinta|ultima|ultimo)\b/);
+        if (o && lineas[ORD[o[1]]] !== undefined) destino = lineas[ORD[o[1]]];
+      }
+    }
+    const combinar = leido.combinar || /\b(combin\w*|mitad|mitades|con otro sabor|dos sabores|2 sabores|tres sabores|3 sabores)\b/.test(n);
+    if (destino === null) {
+      // Una sola pizza pendiente o "combinar" sin decir cuál: no se adivina; se repite la pregunta.
+      if (q.modo === 'varias' && combinar) { await this.comboPreguntarCarrito(to); return true; }
+      return false;
+    }
+    const base = info(destino).sabor;
+    const extras = leido.sabores.filter((sab) => sab !== base);
+    if (q.modo === 'una' && !extras.length && !combinar && !/^(si|sí|quiero combinar|combinar)\b/.test(n)) return false;
+    await this.variasElegir(to, destino, { sabores: extras, tamano: leido.tamano, porciones: leido.porciones });
+    return true;
+  }
+
+  // ---- v3.18 · Quitar un producto del pedido ---------------------------------------------
+
+  /**
+   * "quita la napolitana", "saca el perro ranchero", "cancelar este" (respondiendo a la pregunta de esa
+   * pizza), "ya no quiero la de 4", "elimina una coca cola" → se quita (o se le resta 1) del pedido y se
+   * muestra cómo quedó. Si no se sabe cuál, se pregunta. Devuelve true si lo atendió.
+   */
+  async quitarPorTexto(to, t, { forzar = false } = {}) {
+    const s = sesion(to);
+    const n = normalizar(t).replace(/[¿?¡!.,;:]/g, ' ').replace(/\s+/g, ' ').trim();
+    const m = n.match(/^(?:(?:por favor|porfa|mejor|y|pero|no|ah|bueno|oye|veci)\s+)*(?:quit\w*|sac\w*|elimin\w*|borr\w*|cancel\w*|retir\w*|anul\w*|descart\w*|ya no (?:quiero|queremos|voy a querer)|no (?:quiero|queremos) (?=(?:la|el|las|los|una|un|esa|ese|esta|este)\b)|no (?:me )?(?:mandes|envies|traigas))\s*(.*)$/);
+    if (!m) return false;
+    let resto = m[1].replace(/\b(por favor|porfa|porfavor|gracias|del pedido|de mi pedido|de la orden|del carrito|de mi carrito|mejor)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (/^que\b/.test(resto)) return false; // "no quiero que le echen cebolla" → observación
+    if (/^((el|mi|todo el|todo|nuestro) )?(pedido|orden|todo)$/.test(resto)) return false; // todo el pedido: esCancelar
+    const p = s.pedido;
+    const enviado = p?.estado === 'enviado' && Date.now() - (p.ultimoAt ?? p.enviadoAt ?? 0) < 3 * 3600 * 1000;
+    if (!this.pedidoPendiente(to)) {
+      if (!enviado || !resto) return false;
+      await whatsappService.sendMessage(to, 'Tu pedido ya fue enviado a la cocina 👨‍🍳. Para quitar algo, escríbele ya mismo a un asesor 👇');
+      await this.sendContact(to);
+      return true;
+    }
+    const lista = s.productos ?? [];
+    if (!resto) return false; // "cancelar" / "ya no quiero" solos: todo el pedido (esCancelar)
+    const pronombre = /^(est[ea]s?|es[ea]s?|eso|esto|la|lo|el|las|los|esa pizza|esta pizza|ese plato|este plato|esa|ese|una|uno)$/.test(resto);
+    let idx = null;
+    if (pronombre) {
+      if (s.comboPregunta?.modo === 'una' && Number.isInteger(s.comboPregunta.lineas?.[0])) idx = s.comboPregunta.lineas[0];
+      else if (Number.isInteger(s.comboLinea)) idx = s.comboLinea;
+      else if (lista.length === 1) idx = 0;
+    } else {
+      // Por palabras del nombre ("napolitana", "perro ranchero") y por porciones ("la de 4").
+      const VACIAS = new Set(['pizza', 'pizzas', 'porcion', 'porciones', 'combinada', 'combinado', 'una', 'uno', 'unos', 'unas', 'las', 'los', 'del', 'con', 'que', 'esa', 'ese', 'esta', 'este']);
+      const ws = resto.split(' ').filter((w) => w.length >= 3 && !VACIAS.has(w)).map((w) => w.replace(/(es|s)$/, ''));
+      const num = resto.match(/\bde\s+(\d{1,2})\b/)?.[1];
+      const puntaje = lista.map((x) => {
+        const nombre = normalizar(this.nombreLinea(x)).replace(/[()·]/g, ' ');
+        let sc = ws.filter((w) => nombre.split(/\s+/).some((v) => v.replace(/(es|s)$/, '') === w || (w.length >= 5 && v.startsWith(w)))).length;
+        if (num && new RegExp(`\\b${num} porciones\\b`).test(nombre)) sc += 1;
+        return sc;
+      });
+      const tope = Math.max(0, ...puntaje);
+      const mejores = puntaje.map((v, i) => (v === tope ? i : -1)).filter((i) => i >= 0);
+      const iguales = mejores.length > 1 && mejores.every((i) => this.nombreLinea(lista[i]) === this.nombreLinea(lista[mejores[0]]));
+      if (tope > 0 && (mejores.length === 1 || iguales)) idx = mejores.at(-1); // dos líneas iguales: se quita la última
+      else if (tope > 0 && mejores.length > 1 && !forzar) {
+        await whatsappService.sendMessage(to, `¿Cuál quito? ✍️ Escríbeme el nombre completo:\n\n${mejores.map((i) => `• ${this.nombreLinea(lista[i])}`).join('\n')}`);
+        return true;
+      } else if (!forzar && !/\b(pizza|plato|producto|bebida)\b/.test(resto)) return false; // "quita la cebolla" no es un producto del pedido
+    }
+    if (idx === null || !lista[idx]) {
+      if (forzar || pronombre) {
+        await whatsappService.sendMessage(to, `¿Cuál producto quito? ✍️ Escríbeme el nombre:\n\n${lista.map((x) => `• ${this.nombreLinea(x)}`).join('\n')}`);
+        return true;
+      }
+      return false;
+    }
+    const linea = lista[idx];
+    const cant = Number(linea.quantity) || 1;
+    const nm = resto.match(/^(\d{1,2}|una|un|uno|dos|tres)\b/);
+    const menos = nm ? ({ una: 1, un: 1, uno: 1, dos: 2, tres: 3 }[nm[1]] ?? Number(nm[1])) : cant;
+    const nombre = this.nombreLinea({ ...linea, quantity: 1 });
+    const nueva = lista.map((x) => ({ ...x }));
+    if (menos < cant) nueva[idx].quantity = cant - menos;
+    else nueva.splice(idx, 1);
+    s.comboPregunta = null; s.comboJuntar = null; s.comboLinea = null; s.comboCantidad = null; s.combo = null;
+    if (!nueva.length) {
+      await whatsappService.sendMessage(to, `🗑️ Quité *${nombre}*. Tu pedido quedó vacío.`);
+      return this.cancelarPedido(to).then(() => true);
+    }
+    const { pedidoStr, monto } = this.resumenCarrito(nueva);
+    const recordatorios = s.pedido?.recordatorios ?? 0;
+    nuevoPedido(to, { productos: nueva, pedidoStr, monto });
+    s.pedido = { estado: 'confirmar', creadoAt: Date.now(), recordatorios };
+    console.log(`[pedido] ${to}: quitó ${menos < cant ? `${menos} x ` : ''}${nombre}`);
+    await whatsappService.sendMessage(to, `🗑️ Listo, quité ${menos < cant ? `${menos} ` : ''}*${nombre}* de tu pedido.`);
+    s.comboModo = 'mostrar';
+    await this.comboSeguirCarrito(to);
     return true;
   }
 
@@ -3092,6 +3400,7 @@ class MessageHandler {
       ]);
       return;
     }
+    s.comboPregunta = s.comboPregunta ? { ...s.comboPregunta, modo: null, lineas: [] } : null; // v3.18
     return this.iniciarCombo(to, { tamano, sabores: [sabor], cantidad: 1, origen: 'carrito', linea: i });
   }
 
@@ -3101,13 +3410,18 @@ class MessageHandler {
     s.comboCantidad = null;
     const p = b && s.productos?.[b.linea];
     if (!p) return this.comboSeguirCarrito(to);
-    return this.iniciarCombo(to, { tamano: b.tamano, sabores: [b.sabor], cantidad: todas ? Number(p.quantity) || 1 : 1, origen: 'carrito', linea: b.linea });
+    const extra = s.comboExtra ?? {}; // v3.18: sabores que escribió al elegir la pizza ("combinada con napolitana")
+    s.comboExtra = null;
+    const tamano = TAMANOS.includes(extra.tamano) ? extra.tamano : b.tamano;
+    return this.iniciarCombo(to, { tamano, sabores: [b.sabor, ...(extra.sabores ?? []).filter((x) => x !== b.sabor)], porciones: extra.porciones ?? {}, cantidad: todas ? Number(p.quantity) || 1 : 1, origen: 'carrito', linea: b.linea });
   }
 
   /** Siguiente pizza sin preguntar o, si no hay, "¿Está todo bien?". */
   async comboSeguirCarrito(to) {
     const s = sesion(to);
     s.comboLinea = null;
+    if (s.comboPregunta?.modo === 'una') s.comboPregunta = { ...s.comboPregunta, modo: null, lineas: [] }; // conserva "ronda"
+    if (!this.pizzasSinPreguntar(to).length) { s.comboPregunta = null; s.comboJuntar = null; }
     if (await this.comboPreguntarCarrito(to)) return;
     if (this.pedidoPendiente(to)) { await this.pedirConfirmacion(to, { modo: s.comboModo ?? 'nuevo' }); this.programarRecordatorio(to); }
     s.comboModo = null;

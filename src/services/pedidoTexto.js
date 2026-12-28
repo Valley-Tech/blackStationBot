@@ -350,9 +350,17 @@ const ETIQUETA = /\[\[\s*(?:agregar|agrega|pedido|anotar|anota)\s*:?\s*([^\]]*?)
  * "2 x Picada 4 Personas", "Picada 4 Personas x2", "Desgranado Sencillo ($25.000)"; varias con ";" o "|".
  * `limpio` es el texto sin las etiquetas (ni otras marcas [[…]]), listo para WhatsApp.
  */
+// v3.18: [[QUITAR: 1 x Pizza Napolitana (4 porciones)]] y [[CANCELAR]] (todo el pedido).
+const ETIQUETA_QUITAR = /\[\[\s*(?:quitar|quita|sacar|eliminar)\s*:?\s*([^\]]*?)\s*\]\]/gi;
+const ETIQUETA_CANCELAR = /\[\[\s*cancelar(?:\s+(?:el\s+)?pedido)?\s*\]\]/gi;
+
 export function etiquetasPedido(texto) {
   const pedidos = [];
-  const original = String(texto ?? '');
+  const quitar = [];
+  let cancelar = false;
+  const original = String(texto ?? '')
+    .replace(ETIQUETA_CANCELAR, () => { cancelar = true; return ''; })
+    .replace(ETIQUETA_QUITAR, (_, contenido) => { for (const parte of String(contenido).split(/\s*[;|]\s*/)) if (parte.trim()) quitar.push(parte.replace(/[*_]/g, '').trim()); return ''; });
   let limpio = original.replace(ETIQUETA, (_, contenido) => {
     for (const parte of String(contenido).split(/\s*[;|]\s*/)) {
       const p = parte.replace(/\(?\$\s*[\d.,]+\)?/g, ' ').replace(/\b\d{1,3}(?:[.,]\d{3})+\b/g, ' ').replace(/[*_]/g, '').replace(/\s+/g, ' ').trim();
@@ -366,5 +374,5 @@ export function etiquetasPedido(texto) {
     return '';
   });
   limpio = limpio.replace(/\[\[[^\]]*\]\]/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return { limpio, pedidos: pedidos.filter((x) => x.nombre && x.cantidad >= 1 && x.cantidad <= 30) };
+  return { limpio, pedidos: pedidos.filter((x) => x.nombre && x.cantidad >= 1 && x.cantidad <= 30), quitar, cancelar };
 }
