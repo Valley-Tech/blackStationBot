@@ -1847,7 +1847,7 @@ class MessageHandler {
     if (modo === 'agregar') {
       await this.ofrecerMas(to);
     } else {
-      await whatsappService.sendMessage(to, 'Claro 👌 Arma tu carrito 🛒 con el pedido como lo quieres y envíalo: reemplazo el anterior.\n\n💡 En el carrito puedes cambiar cantidades o quitar productos antes de enviarlo. También puedes escribirme cómo lo quieres.');
+      await whatsappService.sendMessage(to, 'Arma tu carrito 🛒 como lo quieres y envíalo: reemplazo el anterior🔄️.');
       if (!this.menuYaVisto(to)) await this.menuCartas(to);
     }
     this.programarRecordatorio(to);
