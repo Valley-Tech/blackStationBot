@@ -195,9 +195,10 @@ class MessageHandler {
           await this.sendLocation(from);
         } else if (message?.type === 'text' && incomingMessage === 'asesor') {
           await this.sendContact(from);
-        } else if (message?.type === 'text' && this.isReservation(incomingMessage)) {
-          await this.handleMenuOption(from, 'option_2');
-        }
+        } 
+        // else if (message?.type === 'text' && this.isReservation(incomingMessage)) {
+        //   await this.handleMenuOption(from, 'option_2');
+        // }
         else if (message?.type === 'interactive' && message?.interactive.type === 'nfm_reply' && screen === "RESUMEN") {
           await this.respFlow(from, screen, datosReserva, datosPedido, pedidoStr);
           await whatsappService.markAsRead(message.id);
@@ -323,9 +324,9 @@ class MessageHandler {
       {
         type: 'reply', reply: { id: 'option_1', title: 'Pedir 🛒' }
       },
-      {
-        type: 'reply', reply: { id: 'option_2', title: 'Reservar 📋' }
-      },
+      // {
+      //   type: 'reply', reply: { id: 'option_2', title: 'Reservar 📋' }
+      // },
     ];
 
     await whatsappService.sendInteractiveButtons(to, menuMessage, buttons);
@@ -706,10 +707,10 @@ class MessageHandler {
       case 'ver_carta':
         if (!(await this.enviarCartasPdf(to, []))) await this.menuCartas(to);
         break;
-      case 'option_2':
-        await this.sendMediaEvento(to);
-        await this.menuReserva(to);
-        break;
+      // case 'option_2':
+      //   await this.sendMediaEvento(to);
+      //   await this.menuReserva(to);
+      //   break;
       case 'option_3':
         this.assistandState[to] = { step: 'question' };
         response = 'Realiza tu pregunta: ';
@@ -1238,7 +1239,7 @@ class MessageHandler {
     }
     if (lower === 'ubicacion' || lower === 'ubicación') return this.sendLocation(from);
     if (lower === 'asesor') return this.sendContact(from);
-    if (this.isReservation(lower)) return this.handleMenuOption(from, 'option_2');
+    // if (this.isReservation(lower)) return this.handleMenuOption(from, 'option_2');
     if (this.appointmentState[from]) return this.handleAppointmentFlow(from, lower);
 
     // JERARQUÍA 2 · Está armando una pizza: se toma lo que sea de la pizza; lo demás sigue abajo.
